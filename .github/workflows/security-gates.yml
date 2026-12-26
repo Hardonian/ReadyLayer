@@ -47,13 +47,6 @@ jobs:
             --lockfile=package-lock.json
             --recursive
 
-  codeql:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
-        with:
-          languages: javascript-typescript
-      - name: Analyze
-        uses: github/codeql-action/analyze@v3
+  # Note: CodeQL scanning is managed natively by GitHub CodeQL Default Setup
+  # (configured across actions/csharp/go/javascript-typescript/python/rust);
+  # duplicate advanced SARIF uploads are rejected by GitHub when default setup is active.
