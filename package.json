@@ -86,7 +86,7 @@
     "sharp": "^0.35.5"
   },
   "dependencies": {
-    "@babel/parser": "^8.1.6",
+    "@babel/parser": "^8.1.9",
     "@babel/types": "^8.1.8",
     "@octokit/app": "^16.1.5",
     "@octokit/rest": "^22.0.1",
