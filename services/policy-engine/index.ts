@@ -9,6 +9,11 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { createHash } from 'crypto';
 import { Issue } from '../static-analysis';
+import { stableStringify } from '../../lib/provenance';
+import {
+  computeDecisionHash,
+  sortFindingsDeterministically,
+} from '../../lib/provenance/evidence-formats';
 
 export interface PolicyPack {
   id: string;
@@ -55,6 +60,8 @@ export interface EvaluationResult {
   waivedFindings: Issue[];
   nonWaivedFindings: Issue[];
   blockingReason?: string;
+  policyVersionHash: string;
+  decisionHash: string;
 }
 
 export interface EvidenceInputs {
@@ -82,6 +89,8 @@ export interface EvidenceBundle {
   deterministicScore: number;
   artifacts?: Record<string, string>;
   policyChecksum: string;
+  policy_version_hash: string;
+  decision_hash: string;
   toolVersions?: Record<string, string>;
   timings?: Record<string, number>;
   createdAt: Date;
@@ -89,6 +98,8 @@ export interface EvidenceBundle {
 
 export interface EvidenceExport {
   schemaVersion: string;
+  policy_version_hash: string;
+  decision_hash: string;
   evidenceBundle: EvidenceBundle;
   policy: {
     checksum: string;
@@ -231,16 +242,32 @@ export class PolicyEngineService {
       totalScore -= severityPenalty[finding.severity] || 0;
     }
 
+    // Deterministically sort findings & rules so identical inputs always yield identical hashes
+    const sortedWaived = sortFindingsDeterministically(waivedFindings);
+    const sortedNonWaived = sortFindingsDeterministically(nonWaivedFindings);
+    const sortedRulesFired = Array.from(rulesFired).sort();
+
     // Ensure score is in valid range
     const score = Math.max(0, Math.min(100, totalScore));
+    const policyVersionHash = policy.pack.checksum;
+    const decisionHash = computeDecisionHash({
+      policyVersionHash,
+      blocked,
+      score,
+      rulesFired: sortedRulesFired,
+      findings: sortedNonWaived,
+      waivedFindingIds: sortedWaived.map((f) => `${f.ruleId}:${f.file}:${f.line}`),
+    });
 
     return {
       blocked,
       score,
-      rulesFired: Array.from(rulesFired),
-      waivedFindings,
-      nonWaivedFindings,
+      rulesFired: sortedRulesFired,
+      waivedFindings: sortedWaived,
+      nonWaivedFindings: sortedNonWaived,
       blockingReason,
+      policyVersionHash,
+      decisionHash,
     };
   }
 
@@ -254,15 +281,31 @@ export class PolicyEngineService {
     timings?: Record<string, number>,
     resourceId?: { reviewId?: string; testId?: string; docId?: string }
   ): Promise<EvidenceBundle> {
-    // Calculate stable hashes for inputs
-    const diffHash = inputs.diffHash || this.hashContent(JSON.stringify(inputs));
-    const fileListHash = inputs.fileListHash || this.hashContent(JSON.stringify(inputs.files || []));
+    // Calculate stable hashes for inputs using canonical JSON ordering
+    const diffHash = inputs.diffHash || this.hashContent(stableStringify(inputs));
+    const fileListHash = inputs.fileListHash || this.hashContent(stableStringify(inputs.files || []));
+
+    const sortedRulesFired = [...outputs.evaluationResult.rulesFired].sort();
+    const policyVersionHash = policy.pack.checksum;
+    const decisionHash = computeDecisionHash({
+      policyVersionHash,
+      diffHash,
+      blocked: outputs.evaluationResult.blocked,
+      score: outputs.evaluationResult.score,
+      rulesFired: sortedRulesFired,
+      findings: outputs.evaluationResult.nonWaivedFindings,
+      waivedFindingIds: outputs.evaluationResult.waivedFindings.map(
+        (f) => `${f.ruleId}:${f.file}:${f.line}`
+      ),
+    });
 
     // Build inputs metadata
     const inputsMetadata: EvidenceInputs = {
       ...inputs,
       diffHash,
       fileListHash,
+      policy_version_hash: policyVersionHash,
+      decision_hash: decisionHash,
     };
 
     // Get tool versions
@@ -279,10 +322,10 @@ export class PolicyEngineService {
         testId: resourceId?.testId,
         docId: resourceId?.docId,
         inputsMetadata: inputsMetadata as Prisma.InputJsonValue,
-        rulesFired: outputs.evaluationResult.rulesFired as Prisma.InputJsonValue,
+        rulesFired: sortedRulesFired as Prisma.InputJsonValue,
         deterministicScore: outputs.evaluationResult.score,
         artifacts: outputs.artifacts as Prisma.InputJsonValue,
-        policyChecksum: policy.pack.checksum,
+        policyChecksum: policyVersionHash,
         toolVersions: toolVersions as Prisma.InputJsonValue,
         timings: timings as Prisma.InputJsonValue,
       },
@@ -294,10 +337,12 @@ export class PolicyEngineService {
       testId: bundle.testId || undefined,
       docId: bundle.docId || undefined,
       inputsMetadata,
-      rulesFired: outputs.evaluationResult.rulesFired,
+      rulesFired: sortedRulesFired,
       deterministicScore: Number(bundle.deterministicScore),
       artifacts: bundle.artifacts as Record<string, string> | undefined,
       policyChecksum: bundle.policyChecksum,
+      policy_version_hash: policyVersionHash,
+      decision_hash: decisionHash,
       toolVersions: bundle.toolVersions as Record<string, string> | undefined,
       timings: bundle.timings as Record<string, number> | undefined,
       createdAt: bundle.createdAt,
@@ -305,22 +350,48 @@ export class PolicyEngineService {
   }
 
   /**
-   * Export evidence in stable JSON format
+   * Export evidence in canonical, deterministically sorted JSON structure
    */
   exportEvidence(bundle: EvidenceBundle, policy: EffectivePolicy, inputs: EvidenceInputs, outputs: EvidenceOutputs): EvidenceExport {
+    const sortedRules = Array.from(policy.rules.values()).sort((a, b) =>
+      a.ruleId.localeCompare(b.ruleId)
+    );
+    const policyVersionHash = bundle.policy_version_hash || policy.pack.checksum;
+    const decisionHash =
+      bundle.decision_hash ||
+      outputs.evaluationResult.decisionHash ||
+      computeDecisionHash({
+        policyVersionHash,
+        diffHash: bundle.inputsMetadata.diffHash,
+        blocked: outputs.evaluationResult.blocked,
+        score: outputs.evaluationResult.score,
+        rulesFired: outputs.evaluationResult.rulesFired,
+        findings: outputs.evaluationResult.nonWaivedFindings,
+      });
+
     return {
       schemaVersion: '1.0.0',
-      evidenceBundle: bundle,
+      policy_version_hash: policyVersionHash,
+      decision_hash: decisionHash,
+      evidenceBundle: {
+        ...bundle,
+        rulesFired: [...bundle.rulesFired].sort(),
+        policy_version_hash: policyVersionHash,
+        decision_hash: decisionHash,
+      },
       policy: {
         checksum: policy.pack.checksum,
         version: policy.pack.version,
-        rules: Array.from(policy.rules.values()),
+        rules: sortedRules,
       },
       inputs,
-      outputs,
+      outputs: {
+        ...outputs,
+        findings: sortFindingsDeterministically(outputs.findings),
+      },
       timestamps: {
         createdAt: bundle.createdAt.toISOString(),
-        evaluatedAt: new Date().toISOString(),
+        evaluatedAt: bundle.createdAt.toISOString(),
       },
     };
   }

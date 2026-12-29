@@ -1,16 +1,13 @@
 /**
  * Secure Webhook Signature Utilities
  *
- * Provides secure signature verification with timing-attack resistant comparisons.
+ * Provides timing-attack resistant signature verification using crypto.timingSafeEqual.
  */
 
-import { createHmac, createHash } from 'crypto';
+import { createHmac, createHash, timingSafeEqual } from 'crypto';
 
 /**
- * Constant-time string comparison to prevent timing attacks.
- *
- * IMPORTANT: This function is designed to take the same amount of time
- * regardless of where (or if) the strings match.
+ * Constant-time string comparison using Node's crypto.timingSafeEqual.
  *
  * @param a - First string
  * @param b - Second string
@@ -21,15 +18,18 @@ export function secureCompare(a: string, b: string): boolean {
     return false;
   }
 
-  if (a.length !== b.length) {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+
+  if (bufA.length !== bufB.length) {
     return false;
   }
 
-  try {
-    return Buffer.from(a).equals(Buffer.from(b));
-  } catch {
-    return false;
+  if (bufA.length === 0) {
+    return true;
   }
+
+  return timingSafeEqual(bufA, bufB);
 }
 
 /**
@@ -52,16 +52,15 @@ export function verifyHmacSignature(
   }
 
   const hmac = createHmac('sha256', secret);
-  hmac.update(payload);
+  hmac.update(payload, 'utf8');
   const expectedSignature = hmac.digest('hex');
 
   const expectedWithPrefix = `${signaturePrefix}${expectedSignature}`;
 
-  // Try both with and without prefix (some providers vary)
-  return (
-    secureCompare(signature, expectedWithPrefix) ||
-    secureCompare(signature, expectedSignature)
-  );
+  // Constant-time compare both prefixed and bare hex variants without short-circuit leakage
+  const matchesPrefixed = secureCompare(signature, expectedWithPrefix);
+  const matchesRaw = secureCompare(signature, expectedSignature);
+  return matchesPrefixed || matchesRaw;
 }
 
 /**
@@ -78,7 +77,7 @@ export function generateHmacSignature(
   prefix: string = 'sha256='
 ): string {
   const hmac = createHmac('sha256', secret);
-  hmac.update(payload);
+  hmac.update(payload, 'utf8');
   return `${prefix}${hmac.digest('hex')}`;
 }
 
@@ -95,7 +94,7 @@ export function hashSignatureForLogging(signature: string, length: number = 16):
     return 'none';
   }
 
-  const hash = createHash('sha256').update(signature).digest('hex');
+  const hash = createHash('sha256').update(signature, 'utf8').digest('hex');
   return hash.substring(0, length);
 }
 
@@ -116,7 +115,8 @@ export function validateWebhookSecret(secret: string): boolean {
   }
 
   // Should not be easily guessable
-  if (secret === 'webhook_secret' || secret === 'test_secret') {
+  const weakSecrets = new Set(['webhook_secret', 'test_secret', 'changeme', 'secret']);
+  if (weakSecrets.has(secret.toLowerCase())) {
     return false;
   }
 

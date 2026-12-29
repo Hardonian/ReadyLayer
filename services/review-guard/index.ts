@@ -7,22 +7,18 @@
 
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
-import { llmService, LLMRequest, LLMResponse } from '../llm';
 import { staticAnalysisService, Issue } from '../static-analysis';
 import { schemaReconciliationService } from '../schema-reconciliation';
-import { queryEvidence, formatEvidenceForPrompt, isQueryEnabled } from '../../lib/rag';
+import { isQueryEnabled } from '../../lib/rag';
 import { policyEngineService, type EvaluationResult } from '../policy-engine';
 import { createHash } from 'crypto';
 import { UsageLimitExceededError } from '../../lib/usage-enforcement';
-// import { aiAnomalyDetectionService } from '../ai-anomaly-detection'; // Reserved for future use
 import { selfLearningService } from '../self-learning';
 import { predictiveDetectionService } from '../predictive-detection';
 import { failureIntelligenceService } from '../failure-intelligence';
 import { enqueueLLMEnrichment } from './async-processor';
 import { logger } from '../../observability/logging';
-import { redactSecrets, updateRedactionStats } from '../../lib/secrets/redaction';
 import { assertReviewStatusConsistency } from '../../lib/invariants/assertions';
-import { reviewGuardPromptBuilder, combinedPrompt } from '../../lib/prompts/builder';
 import { toJsonValue } from '../../lib/prisma-json';
 
 export interface ReviewRequest {
@@ -533,174 +529,7 @@ export class ReviewGuardService {
     _repositoryId: string,
     _organizationId: string
   ): Promise<void> {
-    // Token usage is tracked per LLM call in recordTokenUsage
-    // This method can be used for aggregate tracking if needed
-  }
-
-  /**
-   * Analyze code with AI
-   * TODO: Fully implement AI analysis
-   * Currently not used - reserved for future AI-based analysis
-   */
-  // @ts-ignore - Reserved for future implementation
-   
-  private async analyzeWithAI(
-    filePath: string,
-    content: string,
-    repositoryId: string,
-    organizationId: string
-  ): Promise<Issue[]> {
-    // Query evidence if RAG is enabled
-    let evidenceSection = '';
-    if (isQueryEnabled()) {
-      try {
-        const evidenceQueries = [
-          `similar violations in repository ${repositoryId}`,
-          `prior enforcement decisions for ${filePath}`,
-          `repo config constraints`,
-        ];
-
-        const allEvidence = [];
-        for (const queryText of evidenceQueries) {
-          const results = await queryEvidence({
-            organizationId,
-            repositoryId,
-            queryText,
-            topK: 3,
-            filters: {
-              sourceTypes: ['review_result', 'repo_file', 'policy_doc'],
-            },
-          });
-          allEvidence.push(...results);
-        }
-
-        if (allEvidence.length > 0) {
-          evidenceSection = formatEvidenceForPrompt(allEvidence);
-        }
-      } catch (_error) {
-        // Evidence retrieval failed - proceed without it (graceful degradation)
-        // Use structured logger instead of console.warn for observability
-        const { logger } = await import('../../observability/logging');
-        logger.warn({
-          err: _error instanceof Error ? _error : new Error(String(_error)),
-          repositoryId,
-          filePath,
-        }, 'Evidence retrieval failed, proceeding without evidence');
-      }
-    }
-
-    // P0: SECURITY - Redact secrets before sending to LLM (INV-E5)
-    const redactionResult = redactSecrets(content, {
-      redactEmail: false,
-      logDetections: true,
-    });
-    updateRedactionStats(redactionResult);
-
-    if (redactionResult.secretsFound > 0) {
-      logger.warn(
-        {
-          filePath,
-          repositoryId,
-          secretsFound: redactionResult.secretsFound,
-          secretTypes: redactionResult.secretTypes,
-        },
-        'Secrets detected and redacted before LLM analysis'
-      );
-    }
-
-    const redactedContent = redactionResult.redacted;
-
-    // P2: Use centralized, versioned prompts (PROMPT_ARCHITECTURE)
-    const builtPrompt = reviewGuardPromptBuilder.buildAnalyzeFilePrompt(
-      filePath,
-      redactedContent,
-      evidenceSection
-    );
-    const prompt = combinedPrompt(builtPrompt);
-
-    const llmRequest: LLMRequest = {
-      prompt,
-      model: 'gpt-4-turbo-preview',
-      organizationId,
-      cache: true,
-      temperature: 0, // P0: Deterministic governance - same inputs = same outputs
-    };
-
-    try {
-      const response = await llmService.complete(llmRequest);
-
-      // Track token usage for anomaly detection
-      await this.recordTokenUsage(response, llmRequest.prompt, repositoryId, organizationId, 'review');
-
-      // Safe parse LLM response (may be malformed JSON)
-      const { extractAndParseJson } = await import('@/lib/safe-json');
-      const issues = extractAndParseJson<Issue[]>(response.content, []);
-
-      // Validate AI output
-      return issues.filter((issue) => {
-        return (
-          issue.ruleId &&
-          issue.severity &&
-          ['critical', 'high', 'medium', 'low'].includes(issue.severity) &&
-          issue.message &&
-          issue.line > 0
-        );
-      });
-    } catch (_error) {
-      // LLM failures MUST block PR
-      throw new Error(
-        `LLM analysis failed: ${_error instanceof Error ? _error.message : 'Unknown error'}. ` +
-        `Cannot complete AI-aware security analysis.`
-      );
-    }
-  }
-
-  /**
-   * Record token usage for anomaly detection
-   */
-  private async recordTokenUsage(
-    response: LLMResponse,
-    prompt: string,
-    repositoryId: string,
-    organizationId: string,
-    service: string
-  ): Promise<void> {
-    try {
-      // Estimate input tokens (rough: ~4 chars per token)
-      const estimatedInputTokens = Math.ceil(prompt.length / 4);
-      
-      // Calculate waste percentage (simplified - would need more sophisticated analysis)
-      const totalTokens = response.tokensUsed;
-      const wastePercentage = totalTokens > 50000 ? 20 : totalTokens > 20000 ? 10 : 5;
-
-      const tokenUsage = await prisma.tokenUsage.create({
-        data: {
-          repositoryId,
-          organizationId,
-          service,
-          provider: response.model.includes('claude') ? 'anthropic' : 'openai',
-          model: response.model,
-          inputTokens: estimatedInputTokens,
-          outputTokens: response.tokensUsed - estimatedInputTokens,
-          totalTokens: response.tokensUsed,
-          cost: response.cost,
-          wastePercentage,
-        },
-      });
-
-      // Record model performance for self-learning
-      await selfLearningService.recordModelPerformance(organizationId, response.model, 
-        response.model.includes('claude') ? 'anthropic' : 'openai', {
-        success: true,
-        responseTime: 0, // Would track actual response time
-        tokensUsed: response.tokensUsed,
-        cost: Number(response.cost),
-        predictionId: tokenUsage.id,
-      });
-    } catch (_error) {
-      // Don't fail review if token tracking fails
-      console.error('Failed to track token usage:', _error);
-    }
+    // Async LLM enrichment workers record token usage per provider call.
   }
 
   /**

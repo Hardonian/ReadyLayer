@@ -3,3 +3,13 @@ updates:
   - package-ecosystem: npm
     directory: /
     schedule: {interval: weekly}
+    groups:
+      prisma:
+        patterns:
+          - "prisma"
+          - "@prisma/*"
+    ignore:
+      - dependency-name: "prisma"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@prisma/client"
+        update-types: ["version-update:semver-major"]

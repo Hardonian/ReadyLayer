@@ -1,7 +1,22 @@
 'use client'
 
+import dynamic from 'next/dynamic'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts'
+
+const BillingUsageChart = dynamic(
+  () =>
+    import('@/components/dashboard/billing-usage-chart').then((mod) => mod.BillingUsageChart),
+  {
+    ssr: false,
+    loading: () => (
+      <div
+        className="h-[360px] w-full rounded-lg border border-border bg-muted/40 animate-pulse"
+        aria-busy="true"
+        aria-label="Loading spending trend chart"
+      />
+    ),
+  }
+)
 
 const chartData = [
   { date: 'Jan 1', cost: 24 },
@@ -28,9 +43,7 @@ export default function BillingUsagePage(): React.JSX.Element {
           </CardHeader>
           <CardContent>
             <div className="text-3xl font-bold">$207.00</div>
-            <p className="text-xs text-muted-foreground mt-1">
-              ↑ 8% from last month
-            </p>
+            <p className="text-xs text-muted-foreground mt-1">↑ 8% from last month</p>
           </CardContent>
         </Card>
 
@@ -40,9 +53,7 @@ export default function BillingUsagePage(): React.JSX.Element {
           </CardHeader>
           <CardContent>
             <div className="text-3xl font-bold">$1,000.00</div>
-            <p className="text-xs text-muted-foreground mt-1">
-              20.7% of budget used
-            </p>
+            <p className="text-xs text-muted-foreground mt-1">20.7% of budget used</p>
           </CardContent>
         </Card>
 
@@ -52,39 +63,17 @@ export default function BillingUsagePage(): React.JSX.Element {
           </CardHeader>
           <CardContent>
             <div className="text-3xl font-bold">$6.90</div>
-            <p className="text-xs text-muted-foreground mt-1">
-              Based on current month
-            </p>
+            <p className="text-xs text-muted-foreground mt-1">Based on current month</p>
           </CardContent>
         </Card>
       </div>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Spending Trend</CardTitle>
-          <CardDescription>
-            Daily LLM spending over the past 30 days
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <ResponsiveContainer width="100%" height={300}>
-            <LineChart data={chartData}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="date" />
-              <YAxis />
-              <Tooltip />
-              <Line type="monotone" dataKey="cost" stroke="#2563eb" strokeWidth={2} />
-            </LineChart>
-          </ResponsiveContainer>
-        </CardContent>
-      </Card>
+      <BillingUsageChart chartData={chartData} />
 
       <Card>
         <CardHeader>
           <CardTitle>Usage Breakdown</CardTitle>
-          <CardDescription>
-            Cost by LLM provider
-          </CardDescription>
+          <CardDescription>Cost by LLM provider</CardDescription>
         </CardHeader>
         <CardContent>
           <div className="space-y-3">

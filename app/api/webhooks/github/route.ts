@@ -104,33 +104,57 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    if (timestamp && nonce) {
-      try {
-        const ts = validateWebhookTimestamp(timestamp);
-        const validatedNonce = validateWebhookNonce(nonce);
-
-        const isReplay = await webhookReplayProtection.isReplay(
-          GITHUB_WEBHOOK_PROVIDER,
-          signature,
-          ts,
-          validatedNonce
-        );
-
-        if (isReplay) {
-          log.warn({ eventType, installationId }, 'Webhook replay detected');
-          metrics.increment('webhooks.replay_detected', { provider: GITHUB_WEBHOOK_PROVIDER });
-          return NextResponse.json(
-            {
-              error: {
-                code: 'REPLAY_DETECTED',
-                message: 'Webhook request is a replay of a previously seen request',
-              },
+    if (timestamp || nonce) {
+      if (!timestamp || !nonce) {
+        return NextResponse.json(
+          {
+            error: {
+              code: 'INVALID_REPLAY_HEADERS',
+              message: 'Both timestamp and nonce headers are required when replay headers are supplied',
             },
-            { status: 400 }
-          );
-        }
+          },
+          { status: 400 }
+        );
+      }
+
+      let ts: number;
+      let validatedNonce: string;
+      try {
+        ts = validateWebhookTimestamp(timestamp);
+        validatedNonce = validateWebhookNonce(nonce);
       } catch {
-        log.warn({}, 'Failed to validate timestamp/nonce, proceeding with signature-only validation');
+        log.warn({ eventType, installationId }, 'Malformed webhook replay headers rejected');
+        metrics.increment('webhooks.replay_invalid', { provider: GITHUB_WEBHOOK_PROVIDER });
+        return NextResponse.json(
+          {
+            error: {
+              code: 'INVALID_REPLAY_HEADERS',
+              message: 'Invalid webhook timestamp or nonce format',
+            },
+          },
+          { status: 400 }
+        );
+      }
+
+      const isReplay = await webhookReplayProtection.isReplay(
+        GITHUB_WEBHOOK_PROVIDER,
+        signature,
+        ts,
+        validatedNonce
+      );
+
+      if (isReplay) {
+        log.warn({ eventType, installationId }, 'Webhook replay detected');
+        metrics.increment('webhooks.replay_detected', { provider: GITHUB_WEBHOOK_PROVIDER });
+        return NextResponse.json(
+          {
+            error: {
+              code: 'REPLAY_DETECTED',
+              message: 'Webhook request is a replay of a previously seen request',
+            },
+          },
+          { status: 400 }
+        );
       }
     }
 

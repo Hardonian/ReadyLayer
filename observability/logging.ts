@@ -1,7 +1,8 @@
 /**
  * Structured Logging
- * 
- * JSON-formatted logs with request IDs and context
+ *
+ * JSON-formatted logs with request IDs, context, and automatic redaction of
+ * sensitive headers, credentials, tokens, and environment secrets.
  */
 
 import pino from 'pino';
@@ -16,6 +17,71 @@ export interface LogContext extends Bindings {
   repositoryId?: string;
 }
 
+const LOG_REDACT_PATHS: string[] = [
+  'authorization',
+  'Authorization',
+  'cookie',
+  'Cookie',
+  'set-cookie',
+  'password',
+  'passwd',
+  'secret',
+  'token',
+  'apiKey',
+  'api_key',
+  'accessToken',
+  'access_token',
+  'refreshToken',
+  'refresh_token',
+  'privateKey',
+  'private_key',
+  'webhookSecret',
+  'webhook_secret',
+  'DATABASE_URL',
+  'SUPABASE_SERVICE_ROLE_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'STRIPE_SECRET_KEY',
+  'READY_LAYER_MASTER_KEY',
+  '*.authorization',
+  '*.Authorization',
+  '*.cookie',
+  '*.password',
+  '*.secret',
+  '*.token',
+  '*.apiKey',
+  '*.accessToken',
+  '*.refreshToken',
+  '*.privateKey',
+  '*.webhookSecret',
+  'headers.authorization',
+  'headers.cookie',
+  'headers["x-api-key"]',
+  'headers["x-gitlab-token"]',
+  'headers["x-hub-signature"]',
+  'headers["x-hub-signature-256"]',
+  'headers["stripe-signature"]',
+  'headers["x-readylayer-webhook-token"]',
+  'req.headers.authorization',
+  'req.headers.cookie',
+];
+
+const INLINE_SECRET_PATTERNS: RegExp[] = [
+  /\b(?:sk|ghp|gho|ghu|ghs|glpat|xox[baprs]|whsec)[-_A-Za-z0-9]{12,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\b/g,
+  /(?:postgresql|postgres|mysql|redis|mongodb)(?:\+[a-z]+)?:\/\/[^\s"'<>]+/gi,
+  /Bearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
+];
+
+export function sanitizeLogString(input: string): string {
+  let sanitized = input;
+  for (const pattern of INLINE_SECRET_PATTERNS) {
+    sanitized = sanitized.replace(pattern, '[REDACTED]');
+  }
+  return sanitized;
+}
+
 class Logger {
   private logger: pino.Logger;
 
@@ -25,6 +91,10 @@ class Logger {
     } else {
       this.logger = pino({
         level: process.env.LOG_LEVEL || 'info',
+        redact: {
+          paths: LOG_REDACT_PATHS,
+          censor: '[REDACTED]',
+        },
         formatters: {
           level: (label) => {
             return { level: label.toUpperCase() };
@@ -41,10 +111,10 @@ class Logger {
   info(messageOrContext: string | LogContext, contextOrMessage?: LogContext | string): void {
     if (typeof messageOrContext === 'string') {
       // Called as info(message, context?)
-      this.logger.info(contextOrMessage as LogContext || {}, messageOrContext);
+      this.logger.info((contextOrMessage as LogContext) || {}, sanitizeLogString(messageOrContext));
     } else {
       // Called as info(context, message) - pino style
-      this.logger.info(messageOrContext, (contextOrMessage as string) || '');
+      this.logger.info(messageOrContext, sanitizeLogString((contextOrMessage as string) || ''));
     }
   }
 
@@ -53,9 +123,9 @@ class Logger {
    */
   warn(messageOrContext: string | LogContext, contextOrMessage?: LogContext | string): void {
     if (typeof messageOrContext === 'string') {
-      this.logger.warn(contextOrMessage as LogContext || {}, messageOrContext);
+      this.logger.warn((contextOrMessage as LogContext) || {}, sanitizeLogString(messageOrContext));
     } else {
-      this.logger.warn(messageOrContext, (contextOrMessage as string) || '');
+      this.logger.warn(messageOrContext, sanitizeLogString((contextOrMessage as string) || ''));
     }
   }
 
@@ -66,25 +136,29 @@ class Logger {
     if (typeof errorOrMessage === 'string') {
       // Called as error(message, context?)
       const errorContext = {
-        ...(messageOrContext as LogContext || {}),
+        ...((messageOrContext as LogContext) || {}),
         ...(context || {}),
       };
-      this.logger.error(errorContext, errorOrMessage);
+      this.logger.error(errorContext, sanitizeLogString(errorOrMessage));
     } else {
       // Called as error(error, message) or error(error, context)
-      const message = typeof messageOrContext === 'string' 
-        ? messageOrContext 
-        : (context as unknown as string) || '';
+      const message =
+        typeof messageOrContext === 'string'
+          ? messageOrContext
+          : (context as unknown as string) || '';
       const errorContext = {
-        ...(typeof messageOrContext === 'object' ? messageOrContext : {}),
+        ...(typeof messageOrContext === 'object' && messageOrContext !== null ? messageOrContext : {}),
         ...(context || {}),
-        error: errorOrMessage instanceof Error ? {
-          message: errorOrMessage.message,
-          stack: errorOrMessage.stack,
-          name: errorOrMessage.name,
-        } : errorOrMessage,
+        error:
+          errorOrMessage instanceof Error
+            ? {
+                message: sanitizeLogString(errorOrMessage.message),
+                stack: errorOrMessage.stack ? sanitizeLogString(errorOrMessage.stack) : undefined,
+                name: errorOrMessage.name,
+              }
+            : errorOrMessage,
       };
-      this.logger.error(errorContext, message);
+      this.logger.error(errorContext, sanitizeLogString(message));
     }
   }
 
@@ -93,9 +167,9 @@ class Logger {
    */
   debug(messageOrContext: string | LogContext, contextOrMessage?: LogContext | string): void {
     if (typeof messageOrContext === 'string') {
-      this.logger.debug(contextOrMessage as LogContext || {}, messageOrContext);
+      this.logger.debug((contextOrMessage as LogContext) || {}, sanitizeLogString(messageOrContext));
     } else {
-      this.logger.debug(messageOrContext, (contextOrMessage as string) || '');
+      this.logger.debug(messageOrContext, sanitizeLogString((contextOrMessage as string) || ''));
     }
   }
 

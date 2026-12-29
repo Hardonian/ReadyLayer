@@ -2,21 +2,23 @@
  * Webhook Replay Protection Service
  *
  * Prevents replay attacks by tracking recently seen webhook signatures/nonces.
- * Uses Redis with TTL for distributed state, falls back to in-memory.
+ * Uses Redis with TTL for distributed state, falls back to bounded in-memory cache.
  *
  * Security model:
- * - Each webhook must include a timestamp and nonce
- * - Signatures are validated against the secret
- * - Replay detection: store (signature + timestamp) with TTL
- * - Reject requests if signature was seen within TTL window
+ * - Each webhook timestamp must fall within the allowed replay window (<= 300s old, <= 30s future skew)
+ * - Nonces are cryptographically random (crypto.randomBytes)
+ * - Cache keys hash the full signature + nonce using SHA-256 (no truncation collisions)
+ * - Reject requests if signature/nonce was seen within TTL window
  */
 
-import { createHash } from 'crypto';
+import { createHash, createHmac, randomBytes } from 'crypto';
 import { createClient, RedisClientType } from 'redis';
 import { logger } from '@/observability/logging';
 
 const WEBHOOK_REPLAY_TTL_SECONDS = 300;
+const WEBHOOK_FUTURE_SKEW_TOLERANCE_MS = 30_000;
 const WEBHOOK_REPLAY_CACHE_KEY = 'readylayer:webhook:replay';
+const MAX_MEMORY_ENTRIES = 10_000;
 
 interface ReplayCacheEntry {
   seenAt: number;
@@ -30,7 +32,7 @@ class WebhookReplayProtection {
   private initialized = false;
 
   constructor() {
-    this.initialize();
+    void this.initialize();
   }
 
   private async initialize(): Promise<void> {
@@ -66,20 +68,20 @@ class WebhookReplayProtection {
 
   generateNonce(): string {
     const timestamp = Date.now().toString();
-    const random = Math.random().toString(36).substring(2, 15);
+    const random = randomBytes(16).toString('hex');
     return `${timestamp}:${random}`;
   }
 
   generateSignature(payload: string, timestamp: string, nonce: string, secret: string): string {
     const payloadToSign = `${timestamp}.${nonce}.${payload}`;
-    return createHash('sha256')
-      .update(payloadToSign)
-      .update(secret)
+    return createHmac('sha256', secret)
+      .update(payloadToSign, 'utf8')
       .digest('hex');
   }
 
   private getCacheKey(provider: string, signature: string): string {
-    return `${WEBHOOK_REPLAY_CACHE_KEY}:${provider}:${signature.substring(0, 16)}`;
+    const digest = createHash('sha256').update(`${provider}:${signature}`, 'utf8').digest('hex');
+    return `${WEBHOOK_REPLAY_CACHE_KEY}:${provider}:${digest}`;
   }
 
   async isReplay(
@@ -91,7 +93,9 @@ class WebhookReplayProtection {
     await this.initialize();
 
     const now = Date.now();
-    const timestampAge = now - timestamp;
+    // Normalize seconds-based unix timestamps to milliseconds
+    const normalizedTs = timestamp < 1e11 ? timestamp * 1000 : timestamp;
+    const timestampAge = now - normalizedTs;
 
     if (timestampAge > WEBHOOK_REPLAY_TTL_SECONDS * 1000) {
       logger.warn(
@@ -101,8 +105,8 @@ class WebhookReplayProtection {
       return true;
     }
 
-    if (timestampAge < 0) {
-      logger.warn({ provider, timestampAge }, 'Webhook timestamp is in the future');
+    if (timestampAge < -WEBHOOK_FUTURE_SKEW_TOLERANCE_MS) {
+      logger.warn({ provider, timestampAge }, 'Webhook timestamp is too far in the future');
       return true;
     }
 
@@ -114,7 +118,7 @@ class WebhookReplayProtection {
         if (existing) {
           const parsed = JSON.parse(existing) as ReplayCacheEntry;
           if (parsed.nonce === nonce) {
-            logger.warn({ provider, cacheKey }, 'Webhook replay detected (Redis)');
+            logger.warn({ provider }, 'Webhook replay detected (Redis)');
             return true;
           }
         }
@@ -122,26 +126,35 @@ class WebhookReplayProtection {
         await this.redisClient.setEx(
           cacheKey,
           WEBHOOK_REPLAY_TTL_SECONDS,
-          JSON.stringify({ seenAt: now, nonce } as ReplayCacheEntry)
+          JSON.stringify({ seenAt: now, nonce } satisfies ReplayCacheEntry)
         );
 
         return false;
       } catch (error) {
-        logger.warn({ error, cacheKey }, 'Redis error during replay check, falling back to memory');
+        logger.warn({ error }, 'Redis error during replay check, falling back to memory');
         this.useRedis = false;
       }
     }
 
     const existing = this.memoryCache.get(cacheKey);
     if (existing) {
-      if (existing.nonce === nonce) {
-        logger.warn({ provider, cacheKey }, 'Webhook replay detected (memory)');
+      if (now - existing.seenAt <= WEBHOOK_REPLAY_TTL_SECONDS * 1000 && existing.nonce === nonce) {
+        logger.warn({ provider }, 'Webhook replay detected (memory)');
         return true;
       }
     }
 
-    this.memoryCache.set(cacheKey, { seenAt: now, nonce });
+    if (this.memoryCache.size >= MAX_MEMORY_ENTRIES) {
+      this.cleanupMemoryCache();
+      if (this.memoryCache.size >= MAX_MEMORY_ENTRIES) {
+        const oldestKey = this.memoryCache.keys().next().value;
+        if (oldestKey) {
+          this.memoryCache.delete(oldestKey);
+        }
+      }
+    }
 
+    this.memoryCache.set(cacheKey, { seenAt: now, nonce });
     this.cleanupMemoryCache();
 
     return false;
@@ -167,7 +180,7 @@ class WebhookReplayProtection {
       try {
         await this.redisClient.del(cacheKey);
       } catch (error) {
-        logger.warn({ error, cacheKey }, 'Failed to clear replay cache in Redis');
+        logger.warn({ error }, 'Failed to clear replay cache in Redis');
       }
     }
 
@@ -203,9 +216,12 @@ class WebhookReplayProtection {
 export const webhookReplayProtection = new WebhookReplayProtection();
 
 export function validateWebhookTimestamp(timestamp: string): number {
-  const ts = parseInt(timestamp, 10);
+  if (!/^\d{10,13}$/.test(timestamp.trim())) {
+    throw new Error('Invalid timestamp format');
+  }
+  const ts = Number.parseInt(timestamp.trim(), 10);
 
-  if (isNaN(ts)) {
+  if (!Number.isFinite(ts) || ts <= 0) {
     throw new Error('Invalid timestamp format');
   }
 
@@ -226,7 +242,7 @@ export function validateWebhookNonce(nonce: string): string {
   }
 
   const parts = nonce.split(':');
-  if (parts.length !== 2) {
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
     throw new Error('Invalid nonce format (must be timestamp:random)');
   }
 

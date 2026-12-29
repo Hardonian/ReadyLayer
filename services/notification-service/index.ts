@@ -12,6 +12,7 @@ import * as crypto from 'crypto';
 import { logger } from '@/observability/logging';
 import { metrics } from '@/observability/metrics';
 import { emailService } from '@/services/email/sender';
+import { safeFetch } from '@/lib/security/ssrf';
 
 export type NotificationChannel = 'email' | 'slack' | 'in-app' | 'webhook';
 export type NotificationType = 'alert' | 'info' | 'warning' | 'error' | 'success';
@@ -227,11 +228,18 @@ export class NotificationService {
             },
           ];
         }
-        const response = await fetch(webhookUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
+        const response = await safeFetch(
+          webhookUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          },
+          {
+            skipDnsLookup: process.env.NODE_ENV === 'test',
+            timeoutMs: 8000,
+          }
+        );
         if (!response.ok) {
           throw new Error(`Slack webhook returned HTTP ${response.status}`);
         }
@@ -326,15 +334,22 @@ export class NotificationService {
         const bodyStr = JSON.stringify({ recipientId, message, timestamp: new Date().toISOString() });
         const signature = crypto.createHmac('sha256', secret).update(bodyStr).digest('hex');
 
-        const response = await fetch(targetUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-ReadyLayer-Signature': `sha256=${signature}`,
-            'X-ReadyLayer-Event': message.type,
+        const response = await safeFetch(
+          targetUrl,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-ReadyLayer-Signature': `sha256=${signature}`,
+              'X-ReadyLayer-Event': message.type,
+            },
+            body: bodyStr,
           },
-          body: bodyStr,
-        });
+          {
+            skipDnsLookup: process.env.NODE_ENV === 'test',
+            timeoutMs: 8000,
+          }
+        );
         if (!response.ok) {
           throw new Error(`Notification webhook returned HTTP ${response.status}`);
         }

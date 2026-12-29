@@ -33,7 +33,7 @@ export function OptimizedImage({
   height,
   className,
   priority = false,
-  loading = 'lazy',
+  loading,
   sizes = '(max-width: 768px) 100vw, (max-width: 1200px) 50vw, 33vw',
   quality = 80,
 }: OptimizedImageProps): React.JSX.Element {
@@ -45,7 +45,7 @@ export function OptimizedImage({
       height={height}
       className={cn('max-w-full h-auto', className)}
       priority={priority}
-      loading={loading}
+      loading={priority ? undefined : (loading ?? 'lazy')}
       sizes={sizes}
       quality={quality}
       decoding="async"

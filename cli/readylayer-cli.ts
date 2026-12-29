@@ -19,6 +19,18 @@ import { performance } from 'perf_hooks';
 const program = new Command();
 const cliStart = performance.now();
 
+/**
+ * Deterministic CLI exit codes for CI/CD composability:
+ * - 0: Policy checks passed
+ * - 1: Runtime, I/O, network, or configuration error
+ * - 2: Policy / security guardrail failure (PR/push blocked)
+ */
+export const CLI_EXIT_CODES = {
+  PASS: 0,
+  RUNTIME_ERROR: 1,
+  POLICY_FAIL: 2,
+} as const;
+
 let redactorPromise: Promise<typeof import('../lib/secrets/redaction')> | null = null;
 
 function cliLog(message: string): void {
@@ -109,34 +121,46 @@ function loadConfig(): ReadyLayerConfig {
 interface ReviewOptions {
   repository?: string;
   ref?: string;
+  json?: boolean;
 }
 
 // Review file
 async function reviewFile(filePath: string, options: ReviewOptions): Promise<void> {
   const config = loadConfig();
-  
+
   if (!config.apiKey) {
-     
-    cliError('Error: READYLAYER_API_KEY not set. Set it in .readylayer.json or environment.');
-    process.exit(1);
+    if (options.json) {
+      cliLog(JSON.stringify({ ok: false, error: 'READYLAYER_API_KEY not set' }, null, 2));
+    } else {
+      cliError('Error: READYLAYER_API_KEY not set. Set it in .readylayer.json or environment.');
+    }
+    process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
   }
 
   if (!fs.existsSync(filePath)) {
-     
-    cliError(`Error: File not found: ${filePath}`);
-    process.exit(1);
+    if (options.json) {
+      cliLog(JSON.stringify({ ok: false, error: `File not found: ${filePath}` }, null, 2));
+    } else {
+      cliError(`Error: File not found: ${filePath}`);
+    }
+    process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
   }
 
   const fileContent = fs.readFileSync(filePath, 'utf-8');
   const repositoryId = options.repository ?? config.repositoryId;
 
   if (!repositoryId) {
-     
-    cliError('Error: Repository ID required. Use --repository or set in .readylayer.json');
-    process.exit(1);
+    if (options.json) {
+      cliLog(JSON.stringify({ ok: false, error: 'Repository ID required' }, null, 2));
+    } else {
+      cliError('Error: Repository ID required. Use --repository or set in .readylayer.json');
+    }
+    process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
   }
 
-  cliLog(`Reviewing ${filePath}...`);
+  if (!options.json) {
+    cliLog(`Reviewing ${filePath}...`);
+  }
 
   try {
     const response = await fetch(`${config.apiUrl}/api/v1/reviews`, {
@@ -154,14 +178,16 @@ async function reviewFile(filePath: string, options: ReviewOptions): Promise<voi
     });
 
     if (!response.ok) {
-       
       const error = await response.json() as { error?: { message?: string } };
-       
-      cliError(`Error: ${error.error?.message ?? response.statusText}`);
-      process.exit(1);
+      const message = error.error?.message ?? response.statusText;
+      if (options.json) {
+        cliLog(JSON.stringify({ ok: false, error: message }, null, 2));
+      } else {
+        cliError(`Error: ${message}`);
+      }
+      process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
     }
 
-     
     const result = await response.json() as {
       data?: {
         status?: string;
@@ -177,10 +203,33 @@ async function reviewFile(filePath: string, options: ReviewOptions): Promise<voi
         isBlocked?: boolean;
       };
     };
+
+    if (options.json) {
+      cliLog(
+        JSON.stringify(
+          {
+            ok: !result.data?.isBlocked,
+            exitCode: result.data?.isBlocked ? CLI_EXIT_CODES.POLICY_FAIL : CLI_EXIT_CODES.PASS,
+            filePath,
+            status: result.data?.status ?? 'unknown',
+            issuesCount: result.data?.issuesCount ?? 0,
+            isBlocked: Boolean(result.data?.isBlocked),
+            issues: result.data?.issues ?? [],
+          },
+          null,
+          2
+        )
+      );
+      if (result.data?.isBlocked) {
+        process.exit(CLI_EXIT_CODES.POLICY_FAIL);
+      }
+      return;
+    }
+
     cliLog('\nReview Results:');
     cliLog(`Status: ${result.data?.status ?? 'unknown'}`);
     cliLog(`Issues Found: ${result.data?.issuesCount ?? 0}`);
-    
+
     if (result.data?.issues && result.data.issues.length > 0) {
       cliLog('\nIssues:');
       result.data.issues.forEach((issue, index) => {
@@ -195,13 +244,18 @@ async function reviewFile(filePath: string, options: ReviewOptions): Promise<voi
 
     if (result.data?.isBlocked) {
       cliLog('\n⚠️  PR would be blocked due to policy violations');
-      process.exit(1);
+      process.exit(CLI_EXIT_CODES.POLICY_FAIL);
     } else {
       cliLog('\n✅ Review passed');
     }
   } catch (error) {
-    cliError(`Error: ${error instanceof Error ? error.message : 'Unknown error'}`);
-    process.exit(1);
+    const safeMsg = await safeCliError(error);
+    if (options.json) {
+      cliLog(JSON.stringify({ ok: false, error: safeMsg }, null, 2));
+    } else {
+      cliError(`Error: ${safeMsg}`);
+    }
+    process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
   }
 }
 
@@ -289,7 +343,8 @@ interface ScanOptions {
   path?: string;
   policy?: string;
   repository?: string;
-  format?: 'console' | 'json' | 'sarif';
+  format?: 'console' | 'json' | 'sarif' | 'junit';
+  json?: boolean;
   maxFiles?: string;
 }
 
@@ -326,92 +381,125 @@ function collectCodeFiles(dir: string, maxFiles: number, collected: string[] = [
 }
 
 async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promise<void> {
+  const effectiveFormat: 'console' | 'json' | 'sarif' | 'junit' = options.json
+    ? 'json'
+    : (options.format ?? 'console');
   const targetDir = path.resolve(options.path || dirArg || '.');
   if (!fs.existsSync(targetDir)) {
-    cliError(`Error: Directory not found: ${targetDir}`);
-    process.exit(1);
+    if (effectiveFormat === 'json') {
+      cliLog(JSON.stringify({ ok: false, error: `Directory not found: ${targetDir}` }, null, 2));
+    } else {
+      cliError(`Error: Directory not found: ${targetDir}`);
+    }
+    process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
   }
 
-  const maxFiles = parseInt(options.maxFiles || '500', 10);
-  const files = collectCodeFiles(targetDir, maxFiles);
+  const maxFiles = Math.max(1, parseInt(options.maxFiles || '500', 10) || 500);
+  const files = collectCodeFiles(targetDir, maxFiles).sort();
 
-  cliLog(`🔍 Scanning ${targetDir} (${files.length} code files)...`);
+  if (effectiveFormat === 'console') {
+    cliLog(`🔍 Scanning ${targetDir} (${files.length} code files)...`);
+  }
 
-  const { StaticAnalysisService } = await import('../services/static-analysis');
+  const [
+    { StaticAnalysisService },
+    { buildJUnitXml, buildSarifReport, computeDecisionHash, sortFindingsDeterministically },
+    { sha256OfText },
+    { mapWithConcurrency, withTimeout },
+  ] = await Promise.all([
+    import('../services/static-analysis'),
+    import('../lib/provenance/evidence-formats'),
+    import('../lib/provenance'),
+    import('../lib/utils/resilience'),
+  ]);
   const staticAnalyzer = new StaticAnalysisService();
 
-  const allIssues: Array<{
-    ruleId: string;
-    severity: 'critical' | 'high' | 'medium' | 'low';
-    file: string;
-    line: number;
-    column?: number;
-    message: string;
-    fix?: string;
-    confidence: number;
-  }> = [];
-
-  for (const file of files) {
+  const perFileResults = await mapWithConcurrency(files, 8, async (file) => {
     try {
       const content = fs.readFileSync(file, 'utf-8');
-      const relPath = path.relative(targetDir, file);
-      const issues = await staticAnalyzer.analyze(relPath, content);
-      allIssues.push(...issues);
+      const relPath = path.relative(targetDir, file).replace(/\\/g, '/');
+      return await withTimeout(
+        () => staticAnalyzer.analyze(relPath, content),
+        10_000,
+        `analyze(${relPath})`
+      );
     } catch (_err) {
       // Continue scanning other files gracefully
+      return [];
     }
-  }
+  });
 
+  const allIssues = perFileResults.flat();
+
+  const sortedIssues = sortFindingsDeterministically(allIssues);
   const counts = {
-    critical: allIssues.filter((i) => i.severity === 'critical').length,
-    high: allIssues.filter((i) => i.severity === 'high').length,
-    medium: allIssues.filter((i) => i.severity === 'medium').length,
-    low: allIssues.filter((i) => i.severity === 'low').length,
+    critical: sortedIssues.filter((i) => i.severity === 'critical').length,
+    high: sortedIssues.filter((i) => i.severity === 'high').length,
+    medium: sortedIssues.filter((i) => i.severity === 'medium').length,
+    low: sortedIssues.filter((i) => i.severity === 'low').length,
   };
 
   const isBlocked = counts.critical > 0 || counts.high > 0;
+  const score = Math.max(
+    0,
+    100 - counts.critical * 20 - counts.high * 10 - counts.medium * 5 - counts.low * 2
+  );
+  const policyContent =
+    options.policy && fs.existsSync(options.policy)
+      ? fs.readFileSync(options.policy, 'utf-8')
+      : 'readylayer-default-static-policy-v1';
+  const policyVersionHash = sha256OfText(policyContent);
+  const decisionHash = computeDecisionHash({
+    policyVersionHash,
+    blocked: isBlocked,
+    score,
+    rulesFired: sortedIssues.map((i) => i.ruleId),
+    findings: sortedIssues,
+  });
 
-  if (options.format === 'json') {
-    cliLog(JSON.stringify({
-      targetDir,
-      filesScanned: files.length,
-      issuesCount: allIssues.length,
-      severityCounts: counts,
-      isBlocked,
-      issues: allIssues,
-    }, null, 2));
-  } else if (options.format === 'sarif') {
-    const sarifReport = {
-      $schema: 'https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json',
-      version: '2.1.0',
-      runs: [{
-        tool: {
-          driver: {
-            name: 'ReadyLayer',
-            version: '1.0.0',
-            informationUri: 'https://readylayer.com',
-          },
+  if (effectiveFormat === 'json') {
+    cliLog(
+      JSON.stringify(
+        {
+          schemaVersion: '1.0.0',
+          targetDir,
+          filesScanned: files.length,
+          issuesCount: sortedIssues.length,
+          severityCounts: counts,
+          score,
+          isBlocked,
+          exitCode: isBlocked ? CLI_EXIT_CODES.POLICY_FAIL : CLI_EXIT_CODES.PASS,
+          policy_version_hash: policyVersionHash,
+          decision_hash: decisionHash,
+          issues: sortedIssues,
         },
-        results: allIssues.map((issue) => ({
-          ruleId: issue.ruleId,
-          level: issue.severity === 'critical' || issue.severity === 'high' ? 'error' : 'warning',
-          message: { text: issue.message },
-          locations: [{
-            physicalLocation: {
-              artifactLocation: { uri: issue.file },
-              region: { startLine: issue.line, startColumn: issue.column || 1 },
-            },
-          }],
-        })),
-      }],
-    };
+        null,
+        2
+      )
+    );
+  } else if (effectiveFormat === 'sarif') {
+    const sarifReport = buildSarifReport({
+      findings: sortedIssues,
+      policyVersionHash,
+      decisionHash,
+      blocked: isBlocked,
+    });
     cliLog(JSON.stringify(sarifReport, null, 2));
+  } else if (effectiveFormat === 'junit') {
+    cliLog(
+      buildJUnitXml({
+        findings: sortedIssues,
+        policyVersionHash,
+        decisionHash,
+        blocked: isBlocked,
+      })
+    );
   } else {
     cliLog('\n=== ReadyLayer Scan Results ===');
-    if (allIssues.length === 0) {
+    if (sortedIssues.length === 0) {
       cliLog('✅ Clean scan: No policy violations found.');
     } else {
-      for (const issue of allIssues) {
+      for (const issue of sortedIssues) {
         const severityTag = issue.severity.toUpperCase().padEnd(8);
         cliLog(`[${severityTag}] ${issue.file}:${issue.line} - ${issue.message} (${issue.ruleId})`);
         if (issue.fix) {
@@ -420,13 +508,15 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
       }
       cliLog('\n----------------------------------------');
       cliLog(`Total Files Scanned: ${files.length}`);
-      cliLog(`Total Findings: ${allIssues.length} (Critical: ${counts.critical}, High: ${counts.high}, Medium: ${counts.medium}, Low: ${counts.low})`);
+      cliLog(`Total Findings: ${sortedIssues.length} (Critical: ${counts.critical}, High: ${counts.high}, Medium: ${counts.medium}, Low: ${counts.low})`);
+      cliLog(`Policy Version Hash: ${policyVersionHash.slice(0, 16)}`);
+      cliLog(`Decision Hash: ${decisionHash.slice(0, 16)}`);
       cliLog(`Decision: ${isBlocked ? '❌ BLOCKED (Policy Violations Detected)' : '⚠️  PASSED WITH WARNINGS'}`);
     }
   }
 
   if (isBlocked) {
-    process.exit(1);
+    process.exit(CLI_EXIT_CODES.POLICY_FAIL);
   }
 }
 
@@ -516,6 +606,7 @@ program
   .description('Review a file for policy violations')
   .option('-r, --repository <id>', 'Repository ID')
   .option('--ref <ref>', 'Git ref (branch or commit SHA)', 'HEAD')
+  .option('--json', 'Emit machine-readable JSON output')
   .action(reviewFile);
 
 program
@@ -524,7 +615,8 @@ program
   .option('-p, --path <path>', 'Root directory to scan (defaults to current directory or [dir])')
   .option('--policy <path>', 'Policy file path')
   .option('-r, --repository <id>', 'Repository ID')
-  .option('-f, --format <format>', 'Output format: console, json, sarif', 'console')
+  .option('-f, --format <format>', 'Output format: console, json, sarif, junit', 'console')
+  .option('--json', 'Shorthand for --format json (clean JSON on stdout)')
   .option('--max-files <number>', 'Maximum files to scan', '500')
   .action(scanDirectory);
 
@@ -809,48 +901,93 @@ program
   .command('agent-guard <target>')
   .description('Run enterprise Agent Blast Radius & Slopsquatting preflight check on a file or diff')
   .option('-d, --diff', 'Treat target as a unified diff file')
-  .action(async (targetPath: string, options: { diff?: boolean }) => {
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(async (targetPath: string, options: { diff?: boolean; json?: boolean }) => {
     if (!fs.existsSync(targetPath)) {
-      cliError(`Error: Target not found: ${targetPath}`);
-      process.exit(1);
+      if (options.json) {
+        cliLog(JSON.stringify({ ok: false, error: `Target not found: ${targetPath}` }, null, 2));
+      } else {
+        cliError(`Error: Target not found: ${targetPath}`);
+      }
+      process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
     }
     const content = fs.readFileSync(targetPath, 'utf-8');
     const { evaluateAgentBlastRadius, scanDiffForSlopsquatting } = await import('../lib/agent-guard');
 
-    cliLog(`🛡️  Running ReadyLayer Agent Guard on ${targetPath}...`);
+    if (!options.json) {
+      cliLog(`🛡️  Running ReadyLayer Agent Guard on ${targetPath}...`);
+    }
 
     if (options.diff) {
       const slopResults = scanDiffForSlopsquatting(content);
-      cliLog('\n=== Package Slopsquatting / Hallucination Audit ===');
-      cliLog(`Status: ${slopResults.passed ? 'PASSED (Clean)' : 'FAILED (Hallucination Detected)'}`);
-      cliLog(slopResults.summary);
-      if (slopResults.inspections.length > 0) {
-        slopResults.inspections.forEach((insp, idx) => {
-          cliLog(`  ${idx + 1}. [${insp.riskLevel}] ${insp.packageName} (score: ${insp.score}/100)`);
-          insp.reasons.forEach((r) => cliLog(`     - ${r}`));
-        });
+      if (options.json) {
+        cliLog(
+          JSON.stringify(
+            {
+              mode: 'diff',
+              target: targetPath,
+              exitCode: slopResults.passed ? CLI_EXIT_CODES.PASS : CLI_EXIT_CODES.POLICY_FAIL,
+              ...slopResults,
+            },
+            null,
+            2
+          )
+        );
+      } else {
+        cliLog('\n=== Package Slopsquatting / Hallucination Audit ===');
+        cliLog(`Status: ${slopResults.passed ? 'PASSED (Clean)' : 'FAILED (Hallucination Detected)'}`);
+        cliLog(slopResults.summary);
+        if (slopResults.inspections.length > 0) {
+          slopResults.inspections.forEach((insp, idx) => {
+            cliLog(`  ${idx + 1}. [${insp.riskLevel}] ${insp.packageName} (score: ${insp.score}/100)`);
+            insp.reasons.forEach((r) => cliLog(`     - ${r}`));
+          });
+        }
+        if (!slopResults.passed) {
+          cliError('\n❌ Agent Guard Blocked: Suspicious hallucinated packages detected.');
+        }
       }
       if (!slopResults.passed) {
-        cliError('\n❌ Agent Guard Blocked: Suspicious hallucinated packages detected.');
-        process.exit(1);
+        process.exit(CLI_EXIT_CODES.POLICY_FAIL);
       }
     } else {
       const blastRadius = evaluateAgentBlastRadius([targetPath]);
-      cliLog('\n=== Agent Blast Radius Containment Audit ===');
-      cliLog(`Highest Risk Tier: ${blastRadius.highestTier}`);
-      cliLog(`Overall Blast Radius Score: ${blastRadius.overallScore}/100`);
-      cliLog(`Autonomous Merge: ${blastRadius.blockedAutonomousMerge ? 'BLOCKED (Dual-Custody Required)' : 'ALLOWED'}`);
-      cliLog(`Summary: ${blastRadius.summary}`);
-      if (blastRadius.remediation) {
-        cliLog(`Remediation: ${blastRadius.remediation}`);
+      if (options.json) {
+        cliLog(
+          JSON.stringify(
+            {
+              mode: 'file',
+              target: targetPath,
+              exitCode: blastRadius.blockedAutonomousMerge
+                ? CLI_EXIT_CODES.POLICY_FAIL
+                : CLI_EXIT_CODES.PASS,
+              ...blastRadius,
+            },
+            null,
+            2
+          )
+        );
+      } else {
+        cliLog('\n=== Agent Blast Radius Containment Audit ===');
+        cliLog(`Highest Risk Tier: ${blastRadius.highestTier}`);
+        cliLog(`Overall Blast Radius Score: ${blastRadius.overallScore}/100`);
+        cliLog(`Autonomous Merge: ${blastRadius.blockedAutonomousMerge ? 'BLOCKED (Dual-Custody Required)' : 'ALLOWED'}`);
+        cliLog(`Summary: ${blastRadius.summary}`);
+        if (blastRadius.remediation) {
+          cliLog(`Remediation: ${blastRadius.remediation}`);
+        }
+        if (blastRadius.blockedAutonomousMerge) {
+          cliError('\n⚠️  Autonomous Merge Prohibited for Tier-0/1 Perimeter Change.');
+        }
       }
       if (blastRadius.blockedAutonomousMerge) {
-        cliError('\n⚠️  Autonomous Merge Prohibited for Tier-0/1 Perimeter Change.');
-        process.exit(1);
+        process.exit(CLI_EXIT_CODES.POLICY_FAIL);
       }
     }
 
-    cliLog('\n✅ Agent Guard passed.');
+    if (!options.json) {
+      cliLog('\n✅ Agent Guard passed.');
+    }
   });
 
 program

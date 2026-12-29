@@ -5,9 +5,17 @@
  * Configured for Postgres scaling per OpenAI playbook.
  */
 
-import { PrismaClient } from '@prisma/client'
+import { Prisma, PrismaClient } from '@prisma/client'
 import { logger } from '../observability/logging'
 import { metrics } from '../observability/metrics'
+
+type EventedPrismaClient = PrismaClient<{
+  log: Array<
+    | { level: 'query'; emit: 'event' }
+    | { level: 'error'; emit: 'event' }
+    | { level: 'warn'; emit: 'event' }
+  >
+}>
 
 // Extend PrismaClient to add connection pool configuration
 const globalForPrisma = globalThis as unknown as {
@@ -17,7 +25,7 @@ const globalForPrisma = globalThis as unknown as {
 /**
  * Determine log level for Prisma based on environment
  */
-function getPrismaLogLevel(): Array<'query' | 'error' | 'warn'> {
+function getPrismaLogLevel(): Prisma.LogLevel[] {
   if (process.env.NODE_ENV === 'development') {
     return ['query', 'error', 'warn']
   }
@@ -34,37 +42,34 @@ function getPrismaLogLevel(): Array<'query' | 'error' | 'warn'> {
  * Create Prisma client with optimized configuration
  */
 function createPrismaClient(): PrismaClient {
-  const client = new PrismaClient({
-    log: getPrismaLogLevel() as Array<'query' | 'error' | 'warn'>,
+  const enableEventLogging =
+    process.env.NODE_ENV === 'production' || process.env.LOG_SLOW_QUERIES === 'true'
 
-    // Query logging in production (for slow query detection)
-    // @ts-ignore - Prisma types don't include this yet
-    ...(process.env.NODE_ENV === 'production' && {
-      // Log queries slower than 1s
+  if (enableEventLogging) {
+    const client: EventedPrismaClient = new PrismaClient({
       log: [
-        { level: 'query' as 'query', emit: 'event' as 'event' },
-        { level: 'error' as 'error', emit: 'event' as 'event' },
+        { level: 'query', emit: 'event' },
+        { level: 'error', emit: 'event' },
+        { level: 'warn', emit: 'event' },
       ],
-    }),
-  })
+    })
 
-  // Hook query events for metrics and slow query logging (with sampling)
-  if (process.env.NODE_ENV === 'production' || process.env.LOG_SLOW_QUERIES === 'true') {
     // Metrics sampling - only record 10% of queries to reduce overhead
     let queryCount = 0
 
-    // @ts-ignore
-    client.$on('query', (e: { query: string; duration: number; params: string }) => {
+    client.$on('query', (e: Prisma.QueryEvent) => {
       const durationMs = e.duration
       queryCount++
 
       // Always log slow queries (> 1s)
       if (durationMs > 1000) {
-        logger.warn({
-          query: e.query.substring(0, 200), // Truncate long queries
-          durationMs,
-          params: e.params,
-        }, 'Slow query detected')
+        logger.warn(
+          {
+            query: e.query.substring(0, 200), // Truncate long queries
+            durationMs,
+          },
+          'Slow query detected'
+        )
 
         metrics.increment('prisma.slow_query', {
           duration_bucket: durationMs > 5000 ? '5s+' : '1-5s',
@@ -77,14 +82,17 @@ function createPrismaClient(): PrismaClient {
       }
     })
 
-    // @ts-ignore
-    client.$on('error', (e: { message: string }) => {
+    client.$on('error', (e: Prisma.LogEvent) => {
       logger.error({ err: new Error(e.message) }, 'Prisma query error')
       metrics.increment('prisma.query.error')
     })
+
+    return client
   }
 
-  return client
+  return new PrismaClient({
+    log: getPrismaLogLevel(),
+  })
 }
 
 export const prisma =

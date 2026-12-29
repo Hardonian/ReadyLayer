@@ -63,6 +63,8 @@ export interface InTotoStatement {
       blastRadiusTier: string;
       slopsquattingFindings: number;
       policyChecksum: string | null;
+      policy_version_hash: string;
+      decision_hash: string;
       evaluatedAt: string;
     };
     materials: Array<{
@@ -248,11 +250,22 @@ export function generateInTotoAttestation(options: {
   signing?: AttestationSigningOptions;
 }): InTotoStatement {
   const diffHash = createHash('sha256').update(options.diffContent).digest('hex');
-  const promptHashes = (options.agent.prompts || []).map((p) =>
-    createHash('sha256').update(p).digest('hex')
-  );
+  const promptHashes = (options.agent.prompts || [])
+    .map((p) => createHash('sha256').update(p).digest('hex'))
+    .sort();
 
   const policyChecksum = options.policyChecksum || null;
+  const policyVersionHash =
+    policyChecksum ||
+    createHash('sha256')
+      .update(
+        canonicalJson({
+          builder: 'https://readylayer.dev/runner',
+          version: '1.0.0',
+          policy: 'default-agent-guard',
+        })
+      )
+      .digest('hex');
   const slopsquattingFindings = (options.slopsquattingResults || []).filter(
     (p) => p.riskLevel === 'CRITICAL' || p.riskLevel === 'HIGH'
   ).length;
@@ -261,6 +274,20 @@ export function generateInTotoAttestation(options: {
   if (slopsquattingFindings > 0 || options.blastRadius.blockedAutonomousMerge) {
     decision = options.blastRadius.requiresDualCustody ? 'NEEDS_DUAL_CUSTODY' : 'BLOCKED';
   }
+
+  const decisionHash = createHash('sha256')
+    .update(
+      canonicalJson({
+        diff_hash: diffHash,
+        policy_version_hash: policyVersionHash,
+        decision,
+        deterministic_score: options.blastRadius.overallScore,
+        blast_radius_tier: options.blastRadius.highestTier,
+        blast_radius_sha256: options.blastRadius.evaluationSha256,
+        slopsquatting_findings: slopsquattingFindings,
+      })
+    )
+    .digest('hex');
 
   const statementWithoutSig = {
     _type: 'https://in-toto.io/Statement/v1' as const,
@@ -301,18 +328,24 @@ export function generateInTotoAttestation(options: {
         blastRadiusTier: options.blastRadius.highestTier,
         slopsquattingFindings,
         policyChecksum,
+        policy_version_hash: policyVersionHash,
+        decision_hash: decisionHash,
         evaluatedAt: new Date().toISOString(),
       },
-      materials: options.materials || [
-        {
-          uri: `git:commit:${options.commitSha}`,
-          digest: /^[0-9a-f]{64}$/i.test(options.commitSha)
-            ? { sha256: options.commitSha.toLowerCase() }
-            : /^[0-9a-f]{40}$/i.test(options.commitSha)
-              ? { sha1: options.commitSha.toLowerCase() }
-              : { ref: options.commitSha },
-        },
-      ],
+      materials: (
+        options.materials || [
+          {
+            uri: `git:commit:${options.commitSha}`,
+            digest: /^[0-9a-f]{64}$/i.test(options.commitSha)
+              ? { sha256: options.commitSha.toLowerCase() }
+              : /^[0-9a-f]{40}$/i.test(options.commitSha)
+                ? { sha1: options.commitSha.toLowerCase() }
+                : { ref: options.commitSha },
+          },
+        ]
+      )
+        .slice()
+        .sort((a, b) => a.uri.localeCompare(b.uri)),
     },
   };
 

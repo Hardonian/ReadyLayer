@@ -450,16 +450,20 @@ export class PrometheusMetrics {
     this.record('nodejs_heap_size_total_bytes', memory.heapTotal);
     this.record('nodejs_heap_size_used_bytes', memory.heapUsed);
 
-    // Active handles/requests (if available)
+    // Active handles/requests (if available on Node.js runtime)
     try {
-      // @ts-expect-error - Node.js internal
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-call
-      const handles = process._getActiveHandles() as unknown[];
-      // @ts-expect-error - Node.js internal
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-call
-      const requests = process._getActiveRequests() as unknown[];
-      this.record('nodejs_active_handles', handles.length);
-      this.record('nodejs_active_requests', requests.length);
+      const processInternals = process as NodeJS.Process & {
+        _getActiveHandles?: () => unknown[];
+        _getActiveRequests?: () => unknown[];
+      };
+      if (typeof processInternals._getActiveHandles === 'function') {
+        const handles = processInternals._getActiveHandles();
+        this.record('nodejs_active_handles', Array.isArray(handles) ? handles.length : 0);
+      }
+      if (typeof processInternals._getActiveRequests === 'function') {
+        const requests = processInternals._getActiveRequests();
+        this.record('nodejs_active_requests', Array.isArray(requests) ? requests.length : 0);
+      }
     } catch {
       // Ignore if not available
     }

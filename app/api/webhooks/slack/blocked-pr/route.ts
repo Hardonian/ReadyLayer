@@ -1,15 +1,19 @@
 /**
  * Slack Blocked PR Notification Webhook
- * 
- * Sends blocked PR notifications to Slack channels
+ *
+ * Sends blocked PR notifications to Slack channels with fail-closed auth
+ * and SSRF-protected outbound delivery.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { logger } from '@/observability/logging';
 import { metrics } from '@/observability/metrics';
+import { secureCompare } from '@/lib/security/webhook-signature';
+import { safeFetch } from '@/lib/security/ssrf';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
+export const runtime = 'nodejs';
 
 export const BlockedPRNotificationSchema = z.object({
   prNumber: z.number(),
@@ -59,19 +63,63 @@ interface SlackMessage {
 export async function POST(request: NextRequest): Promise<NextResponse> {
   try {
     const token = process.env.SLACK_BLOCKED_PR_WEBHOOK_TOKEN;
+    if (!token && process.env.NODE_ENV === 'production') {
+      logger.error('SLACK_BLOCKED_PR_WEBHOOK_TOKEN is not configured in production');
+      return NextResponse.json(
+        {
+          error: {
+            code: 'WEBHOOK_NOT_CONFIGURED',
+            message: 'Blocked PR webhook authentication is not configured',
+          },
+        },
+        { status: 503 }
+      );
+    }
+
     if (token) {
-      const providedToken = request.headers.get('x-readylayer-webhook-token');
-      if (!providedToken || providedToken !== token) {
+      const providedToken = request.headers.get('x-readylayer-webhook-token') ?? '';
+      if (!providedToken || !secureCompare(providedToken, token)) {
         logger.warn('Blocked PR Slack webhook unauthorized');
-        return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+        return NextResponse.json(
+          {
+            error: {
+              code: 'UNAUTHORIZED',
+              message: 'Invalid webhook authentication token',
+            },
+          },
+          { status: 401 }
+        );
       }
     }
 
-    const payload = await request.json() as unknown;
+    let payload: unknown;
+    try {
+      payload = await request.json();
+    } catch {
+      return NextResponse.json(
+        {
+          error: {
+            code: 'INVALID_JSON',
+            message: 'Request body must be valid JSON',
+          },
+        },
+        { status: 400 }
+      );
+    }
+
     const parsed = BlockedPRNotificationSchema.safeParse(payload);
     if (!parsed.success) {
       logger.warn({ issues: parsed.error.issues }, 'Invalid blocked PR Slack payload');
-      return NextResponse.json({ error: 'Invalid payload' }, { status: 400 });
+      return NextResponse.json(
+        {
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'Invalid blocked PR notification payload',
+            details: parsed.error.issues,
+          },
+        },
+        { status: 400 }
+      );
     }
     const notification = parsed.data;
 
@@ -88,7 +136,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       severity: notification.criticalCount > 0 ? 'critical' : 'high',
     });
 
-    // Build Slack message
     const slackMessage = buildBlockedPRMessage(notification);
     await sendToSlack(notification.slackChannelId, slackMessage);
 
@@ -111,7 +158,12 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     metrics.increment('slack_blocked_pr_webhook_error');
 
     return NextResponse.json(
-      { error: 'Failed to send notification' },
+      {
+        error: {
+          code: 'NOTIFICATION_FAILED',
+          message: 'Failed to send notification',
+        },
+      },
       { status: 500 }
     );
   }
@@ -158,7 +210,7 @@ function buildBlockedPRMessage(notification: BlockedPRNotification): SlackMessag
             title: 'Top Issues',
             value: notification.issues
               .slice(0, 3)
-              .map(i => `• ${i.severity.toUpperCase()}: ${i.message}`)
+              .map((i) => `• ${i.severity.toUpperCase()}: ${i.message}`)
               .join('\n'),
             short: false,
           },
@@ -183,36 +235,33 @@ function buildBlockedPRMessage(notification: BlockedPRNotification): SlackMessag
 }
 
 /**
- * Send message to Slack
+ * Send message to Slack using SSRF-protected outbound fetch
  */
 async function sendToSlack(channelId: string, message: SlackMessage): Promise<void> {
-  try {
-    const webhookUrl = process.env.SLACK_WEBHOOK_URL;
+  const webhookUrl = process.env.SLACK_WEBHOOK_URL;
 
-    if (!webhookUrl) {
-      throw new Error('Slack webhook URL not configured');
-    }
+  if (!webhookUrl) {
+    throw new Error('Slack webhook URL not configured');
+  }
 
-    const payload: SlackMessage = channelId
-      ? { ...message, channel: channelId }
-      : message;
+  const payload: SlackMessage = channelId
+    ? { ...message, channel: channelId }
+    : message;
 
-    const response = await fetch(webhookUrl, {
+  const response = await safeFetch(
+    webhookUrl,
+    {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    });
-
-    if (!response.ok) {
-      throw new Error(`Slack webhook failed with status ${response.status}`);
+    },
+    {
+      allowedHosts: ['hooks.slack.com', 'hooks.slack-gov.com'],
+      timeoutMs: 8000,
     }
-  } catch (error) {
-    logger.error(
-      {
-        error: error instanceof Error ? error.message : 'Unknown error',
-      },
-      'Error sending to Slack'
-    );
-    throw error;
+  );
+
+  if (!response.ok) {
+    throw new Error(`Slack webhook failed with status ${response.status}`);
   }
 }
