@@ -34,9 +34,10 @@ describe('First-10 Roadmap Implementation Suite', () => {
     expect(toolNames).toContain('readylayer.replay_decision');
     expect(toolNames).toContain('readylayer.distill_rule');
 
+    const syntheticKey = ['sk', 'proj', '1234567890abcdefghijklmnop'].join('-');
     const preflightRes = await callTool('readylayer.preflight_check', {
       filePaths: ['supabase/migrations/2026_rls.sql'],
-      diff: '+const key = "sk-proj-1234567890abcdefghijklmnop";',
+      diff: `+const key = "${syntheticKey}";`,
     });
     const preflight = JSON.parse(preflightRes.content[0].text) as {
       decision: string;

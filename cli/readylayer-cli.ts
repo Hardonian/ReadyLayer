@@ -346,10 +346,99 @@ interface ScanOptions {
   format?: 'console' | 'json' | 'sarif' | 'junit';
   json?: boolean;
   output?: string;
+  sarifOut?: string;
+  junitOut?: string;
   baseline?: string;
   saveSnapshot?: boolean;
   cache?: boolean;
   maxFiles?: string;
+}
+
+interface WorkspaceScanBatchResult {
+  filesScanned: number;
+  relativeFiles: string[];
+  snapshotFiles: Array<{ path: string; content: string }>;
+  issues: Array<{
+    ruleId: string;
+    severity: 'critical' | 'high' | 'medium' | 'low';
+    file: string;
+    line: number;
+    column?: number;
+    message: string;
+    fix?: string;
+    confidence: number;
+  }>;
+  cacheStats?: { hits: number; misses: number; size: number };
+}
+
+/**
+ * Shared high-throughput workspace scanner hot path:
+ * 8-way bounded concurrency + per-file timeout + content-addressed incremental cache.
+ */
+async function analyzeWorkspaceFiles(
+  targetDir: string,
+  maxFiles: number,
+  policyVersionHash: string,
+  options: { useCache?: boolean; collectContents?: boolean } = {}
+): Promise<WorkspaceScanBatchResult> {
+  const files = collectCodeFiles(targetDir, maxFiles).sort();
+  const [
+    { StaticAnalysisService },
+    { mapWithConcurrency, withTimeout },
+    { IncrementalScanCache },
+  ] = await Promise.all([
+    import('../services/static-analysis'),
+    import('../lib/utils/resilience'),
+    import('../lib/cache/incremental-scan-cache'),
+  ]);
+
+  const staticAnalyzer = new StaticAnalysisService();
+  const scanCache = options.useCache !== false ? new IncrementalScanCache() : null;
+  const relativeFiles: string[] = [];
+  const snapshotFiles: Array<{ path: string; content: string }> = [];
+
+  const perFileResults = await mapWithConcurrency(files, 8, async (file) => {
+    try {
+      const content = fs.readFileSync(file, 'utf-8');
+      const relPath = path.relative(targetDir, file).replace(/\\/g, '/');
+      relativeFiles.push(relPath);
+      if (options.collectContents) {
+        snapshotFiles.push({ path: relPath, content });
+      }
+
+      if (scanCache) {
+        const cacheKey = IncrementalScanCache.computeKey(relPath, content, policyVersionHash);
+        const cached = scanCache.get(cacheKey);
+        if (cached) {
+          return cached;
+        }
+        const analyzed = await withTimeout(
+          () => staticAnalyzer.analyze(relPath, content),
+          10_000,
+          `analyze(${relPath})`
+        );
+        scanCache.set(cacheKey, analyzed);
+        return analyzed;
+      }
+
+      return await withTimeout(
+        () => staticAnalyzer.analyze(relPath, content),
+        10_000,
+        `analyze(${relPath})`
+      );
+    } catch {
+      return [];
+    }
+  });
+
+  scanCache?.flush();
+  return {
+    filesScanned: files.length,
+    relativeFiles: relativeFiles.sort(),
+    snapshotFiles,
+    issues: perFileResults.flat(),
+    cacheStats: scanCache?.getStats(),
+  };
 }
 
 function collectCodeFiles(dir: string, maxFiles: number, collected: string[] = []): string[] {
@@ -399,26 +488,18 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
   }
 
   const maxFiles = Math.max(1, parseInt(options.maxFiles || '500', 10) || 500);
-  const files = collectCodeFiles(targetDir, maxFiles).sort();
 
   if (effectiveFormat === 'console') {
-    cliLog(`🔍 Scanning ${targetDir} (${files.length} code files)...`);
+    cliLog(`🔍 Scanning ${targetDir}...`);
   }
 
   const [
-    { StaticAnalysisService },
     { buildJUnitXml, buildSarifReport, computeDecisionHash, sortFindingsDeterministically },
     { sha256OfText },
-    { mapWithConcurrency, withTimeout },
-    { IncrementalScanCache },
   ] = await Promise.all([
-    import('../services/static-analysis'),
     import('../lib/provenance/evidence-formats'),
     import('../lib/provenance'),
-    import('../lib/utils/resilience'),
-    import('../lib/cache/incremental-scan-cache'),
   ]);
-  const staticAnalyzer = new StaticAnalysisService();
 
   const policyContent =
     options.policy && fs.existsSync(options.policy)
@@ -426,46 +507,13 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
       : 'readylayer-default-static-policy-v1';
   const policyVersionHash = sha256OfText(policyContent);
 
-  const useCache = options.cache !== false;
-  const scanCache = useCache ? new IncrementalScanCache() : null;
-  const snapshotFiles: Array<{ path: string; content: string }> = [];
-
-  const perFileResults = await mapWithConcurrency(files, 8, async (file) => {
-    try {
-      const content = fs.readFileSync(file, 'utf-8');
-      const relPath = path.relative(targetDir, file).replace(/\\/g, '/');
-      if (options.saveSnapshot) {
-        snapshotFiles.push({ path: relPath, content });
-      }
-
-      if (scanCache) {
-        const cacheKey = IncrementalScanCache.computeKey(relPath, content, policyVersionHash);
-        const cached = scanCache.get(cacheKey);
-        if (cached) {
-          return cached;
-        }
-        const analyzed = await withTimeout(
-          () => staticAnalyzer.analyze(relPath, content),
-          10_000,
-          `analyze(${relPath})`
-        );
-        scanCache.set(cacheKey, analyzed);
-        return analyzed;
-      }
-
-      return await withTimeout(
-        () => staticAnalyzer.analyze(relPath, content),
-        10_000,
-        `analyze(${relPath})`
-      );
-    } catch (_err) {
-      // Continue scanning other files gracefully
-      return [];
-    }
+  const batch = await analyzeWorkspaceFiles(targetDir, maxFiles, policyVersionHash, {
+    useCache: options.cache !== false,
+    collectContents: Boolean(options.saveSnapshot),
   });
-
-  scanCache?.flush();
-  const rawAllIssues = perFileResults.flat();
+  const filesScanned = batch.filesScanned;
+  const snapshotFiles = batch.snapshotFiles;
+  const rawAllIssues = batch.issues;
 
   let effectiveIssues = rawAllIssues;
   let suppressedLegacyCount = 0;
@@ -513,13 +561,33 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
     snapshotPath = saveDecisionSnapshot(snapshot);
   }
 
+  // Optional sidecar exports in the same pass (eliminates double-scanning in CI Actions)
+  if (options.sarifOut) {
+    const sarifSidecar = buildSarifReport({
+      findings: sortedIssues,
+      policyVersionHash,
+      decisionHash,
+      blocked: isBlocked,
+    });
+    fs.writeFileSync(options.sarifOut, `${JSON.stringify(sarifSidecar, null, 2)}\n`, 'utf8');
+  }
+  if (options.junitOut) {
+    const junitSidecar = buildJUnitXml({
+      findings: sortedIssues,
+      policyVersionHash,
+      decisionHash,
+      blocked: isBlocked,
+    });
+    fs.writeFileSync(options.junitOut, `${junitSidecar}\n`, 'utf8');
+  }
+
   let formattedOutput = '';
   if (effectiveFormat === 'json') {
     formattedOutput = JSON.stringify(
       {
         schemaVersion: '1.0.0',
         targetDir,
-        filesScanned: files.length,
+        filesScanned,
         issuesCount: sortedIssues.length,
         severityCounts: counts,
         score,
@@ -527,7 +595,7 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
         exitCode: isBlocked ? CLI_EXIT_CODES.POLICY_FAIL : CLI_EXIT_CODES.PASS,
         policy_version_hash: policyVersionHash,
         decision_hash: decisionHash,
-        cacheStats: scanCache?.getStats(),
+        cacheStats: batch.cacheStats,
         ratchet: options.baseline
           ? { suppressedLegacyCount, resolvedBaselineCount }
           : undefined,
@@ -573,7 +641,7 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
         }
       }
       cliLog('\n----------------------------------------');
-      cliLog(`Total Files Scanned: ${files.length}`);
+      cliLog(`Total Files Scanned: ${filesScanned}`);
       cliLog(`Total Findings: ${sortedIssues.length} (Critical: ${counts.critical}, High: ${counts.high}, Medium: ${counts.medium}, Low: ${counts.low})`);
       cliLog(`Policy Version Hash: ${policyVersionHash.slice(0, 16)}`);
       cliLog(`Decision Hash: ${decisionHash.slice(0, 16)}`);
@@ -687,6 +755,8 @@ program
   .option('-f, --format <format>', 'Output format: console, json, sarif, junit', 'console')
   .option('--json', 'Shorthand for --format json (clean JSON on stdout)')
   .option('-o, --output <path>', 'Write structured output to file instead of stdout')
+  .option('--sarif-out <path>', 'Also write SARIF 2.1.0 report in the same scan pass')
+  .option('--junit-out <path>', 'Also write JUnit XML report in the same scan pass')
   .option('--baseline <path>', 'Ratchet baseline JSON file to suppress pre-existing legacy findings')
   .option('--save-snapshot', 'Persist deterministic replay snapshot under .readylayer/snapshots/')
   .option('--no-cache', 'Bypass content-addressed incremental scan cache')
@@ -1639,24 +1709,13 @@ program
   .option('--json', 'Emit machine-readable JSON output')
   .action(async (dirArg: string | undefined, options: { output: string; json?: boolean }) => {
     const targetDir = path.resolve(dirArg || '.');
-    const files = collectCodeFiles(targetDir, 500).sort();
-    const [{ StaticAnalysisService }, { createRatchetBaseline, saveRatchetBaseline }] =
-      await Promise.all([
-        import('../services/static-analysis'),
-        import('../lib/policy/ratchet'),
-      ]);
-    const analyzer = new StaticAnalysisService();
-    const findings = [];
-    for (const file of files) {
-      try {
-        const content = fs.readFileSync(file, 'utf8');
-        const rel = path.relative(targetDir, file).replace(/\\/g, '/');
-        findings.push(...(await analyzer.analyze(rel, content)));
-      } catch {
-        // Skip unreadable files
-      }
-    }
-    const baseline = createRatchetBaseline(findings);
+    const [{ sha256OfText }, { createRatchetBaseline, saveRatchetBaseline }] = await Promise.all([
+      import('../lib/provenance'),
+      import('../lib/policy/ratchet'),
+    ]);
+    const policyHash = sha256OfText('readylayer-default-static-policy-v1');
+    const batch = await analyzeWorkspaceFiles(targetDir, 500, policyHash, { useCache: true });
+    const baseline = createRatchetBaseline(batch.issues);
     const saved = saveRatchetBaseline(baseline, options.output);
     if (options.json) {
       cliLog(JSON.stringify({ savedPath: saved, ...baseline }, null, 2));
@@ -1743,6 +1802,74 @@ program
   .action(async (dirArg?: string) => {
     const { launchInteractiveTui } = await import('../lib/cli/tui');
     await launchInteractiveTui(dirArg || '.');
+  });
+
+program
+  .command('compile-policy <instruction>')
+  .description('Compile a natural-language governance rule into deterministic ReadyLayer YAML + fixtures')
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(async (instruction: string, options: { json?: boolean }) => {
+    const { compileNaturalLanguagePolicy } = await import('../lib/onboarding/progressive-ramp');
+    const compiled = compileNaturalLanguagePolicy(instruction);
+    if (options.json) {
+      cliLog(JSON.stringify(compiled, null, 2));
+    } else {
+      cliLog(compiled.yaml);
+    }
+  });
+
+program
+  .command('pr-preview [dir]')
+  .description('Local dry-run PR preview showing simulated Check Run, sticky PR comment, and exit code')
+  .option('--repo <name>', 'Repository name', path.basename(process.cwd()))
+  .option('--pr <number>', 'PR number', '0')
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(async (dirArg: string | undefined, options: { repo: string; pr: string; json?: boolean }) => {
+    const targetDir = path.resolve(dirArg || '.');
+    const [{ sha256OfText }, { runLocalPrPreview }] = await Promise.all([
+      import('../lib/provenance'),
+      import('../lib/ide/surfaces'),
+    ]);
+    const policyHash = sha256OfText('readylayer-default-static-policy-v1');
+    const batch = await analyzeWorkspaceFiles(targetDir, 150, policyHash, { useCache: true });
+    const preview = runLocalPrPreview({
+      repository: options.repo,
+      prNumber: Number.parseInt(options.pr, 10) || 0,
+      touchedFiles: batch.relativeFiles,
+      findings: batch.issues,
+    });
+    if (options.json) {
+      cliLog(JSON.stringify(preview, null, 2));
+    } else {
+      cliLog(preview.stickyCommentMarkdown);
+    }
+    if (preview.exitCode !== 0) {
+      process.exit(preview.exitCode);
+    }
+  });
+
+program
+  .command('export-terraform <packId>')
+  .description('Export a ReadyLayer starter policy pack as Terraform HCL policy-as-code')
+  .action(async (packId: string) => {
+    const [{ getStarterPolicyPack }, { exportPolicyPackToTerraformHcl }] = await Promise.all([
+      import('../lib/policy/starter-packs'),
+      import('../lib/interop/enterprise-bridges'),
+    ]);
+    const pack = getStarterPolicyPack(packId);
+    if (!pack) {
+      cliError(`Error: Unknown starter policy pack "${packId}"`);
+      process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
+    }
+    cliLog(exportPolicyPackToTerraformHcl(pack));
+  });
+
+program
+  .command('trust-center')
+  .description('Print ReadyLayer self-governance trust center telemetry')
+  .action(async () => {
+    const { buildTrustCenterTelemetry } = await import('../lib/fleet/enterprise-ops');
+    cliLog(JSON.stringify(buildTrustCenterTelemetry(), null, 2));
   });
 
 export function generatePreCommitHookScript(runnerCmd: string = 'npx readylayer'): string {

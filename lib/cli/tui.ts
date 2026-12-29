@@ -15,6 +15,8 @@ import { computeDecisionHash, sortFindingsDeterministically } from '../provenanc
 import { createDecisionSnapshot, saveDecisionSnapshot } from '../provenance/replay';
 import { renderMergeConfidenceCertificateSvg } from '../cultural-artifacts/certificate-svg';
 import { sha256OfText } from '../provenance';
+import { IncrementalScanCache } from '../cache/incremental-scan-cache';
+import { mapWithConcurrency, withTimeout } from '../utils/resilience';
 
 export interface TuiState {
   targetDir: string;
@@ -69,29 +71,34 @@ export async function buildTuiState(targetDir: string, maxFiles: number = 250): 
   const resolved = path.resolve(targetDir);
   const files = collectFiles(resolved, maxFiles).sort();
   const analyzer = new StaticAnalysisService();
+  const policyVersionHash = sha256OfText('readylayer-default-static-policy-v1');
+  const cache = new IncrementalScanCache();
   const fileContents = new Map<string, string>();
-  const rawIssues: Issue[] = [];
 
-  for (const file of files) {
+  const perFile = await mapWithConcurrency(files, 8, async (file) => {
     try {
       const content = fs.readFileSync(file, 'utf8');
       const rel = path.relative(resolved, file).replace(/\\/g, '/');
       fileContents.set(rel, content);
-      const found = await analyzer.analyze(rel, content);
-      rawIssues.push(...found);
+      const cacheKey = IncrementalScanCache.computeKey(rel, content, policyVersionHash);
+      const cached = cache.get(cacheKey);
+      if (cached) return cached;
+      const found = await withTimeout(() => analyzer.analyze(rel, content), 10_000, `tui(${rel})`);
+      cache.set(cacheKey, found);
+      return found;
     } catch {
-      // Skip unreadable file
+      return [];
     }
-  }
+  });
+  cache.flush();
 
-  const issues = sortFindingsDeterministically(rawIssues);
+  const issues = sortFindingsDeterministically(perFile.flat());
   const critical = issues.filter((i) => i.severity === 'critical').length;
   const high = issues.filter((i) => i.severity === 'high').length;
   const medium = issues.filter((i) => i.severity === 'medium').length;
   const low = issues.filter((i) => i.severity === 'low').length;
   const blocked = critical > 0 || high > 0;
   const score = Math.max(0, 100 - critical * 20 - high * 10 - medium * 5 - low * 2);
-  const policyVersionHash = sha256OfText('readylayer-default-static-policy-v1');
   const decisionHash = computeDecisionHash({
     policyVersionHash,
     blocked,

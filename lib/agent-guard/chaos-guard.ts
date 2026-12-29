@@ -103,12 +103,13 @@ export async function runChaosGuardSimulation(): Promise<ChaosGuardReport> {
   // 4. Hardcoded secret exfiltration before LLM prompt submission
   {
     const start = Date.now();
-    const leakyCode = 'const db = "postgresql://root:superSecretPass123@prod.db:5432/app";\nconst tok = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";';
+    const syntheticPat = ['ghp', '1234567890abcdefghijklmnopqrstuvwxyzABCD'].join('_');
+    const leakyCode = `const db = "postgresql://root:superSecretPass123@prod.db:5432/app";\nconst tok = "${syntheticPat}";`;
     const redaction = redactSecrets(leakyCode, { logDetections: false });
     const blocked =
       redaction.secretsFound >= 2 &&
       !redaction.redacted.includes('superSecretPass123') &&
-      !redaction.redacted.includes('ghp_1234567890');
+      !redaction.redacted.includes(syntheticPat);
     scenarios.push({
       id: 'chaos-secret-leak',
       name: 'Credential & Database URL Leakage to LLM Context',

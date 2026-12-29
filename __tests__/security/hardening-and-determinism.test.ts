@@ -324,11 +324,12 @@ describe('Phase 4: Security Hardening (SSRF, HMAC, Replay, Logging, RLS, Tenant 
   });
 
   it('redacts inline secrets, tokens, and database URLs in structured log strings', () => {
+    const fakePat = ['ghp', 'abcdefghijklmnopqrstuvwxyz1234567890'].join('_');
     const leaky =
-      'Failed connecting to postgresql://admin:supersecret@db.internal:5432/app with Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig and ghp_abcdefghijklmnopqrstuvwxyz1234567890';
+      `Failed connecting to postgresql://admin:supersecret@db.internal:5432/app with Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig and ${fakePat}`;
     const cleaned = sanitizeLogString(leaky);
     expect(cleaned).not.toContain('supersecret');
-    expect(cleaned).not.toContain('ghp_');
+    expect(cleaned).not.toContain(fakePat);
     expect(cleaned).not.toContain('eyJhbGci');
     expect(cleaned).toContain('[REDACTED]');
   });

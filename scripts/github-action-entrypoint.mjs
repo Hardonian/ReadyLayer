@@ -52,6 +52,15 @@ function main() {
     baseArgs.push('--save-snapshot');
   }
 
+  // Emit SARIF or JUnit in the exact same scan pass (eliminates double cold-start & rescan)
+  let sarifFile = '';
+  if (format === 'sarif') {
+    baseArgs.push('--sarif-out', outputFile);
+    sarifFile = outputFile;
+  } else if (format === 'junit') {
+    baseArgs.push('--junit-out', outputFile);
+  }
+
   const jsonRun = runCli(actionPath, baseArgs);
   if (!jsonRun.stdout || !jsonRun.stdout.trim()) {
     process.stderr.write(jsonRun.stderr || 'ReadyLayer CLI produced no output\n');
@@ -66,20 +75,7 @@ function main() {
     process.exit(1);
   }
 
-  // Write primary output file in requested format
-  let sarifFile = '';
-  if (format === 'sarif') {
-    const sarifArgs = ['scan', targetPath, '--format', 'sarif'];
-    if (policyPath) sarifArgs.push('--policy', policyPath);
-    const sarifRun = runCli(actionPath, sarifArgs);
-    fs.writeFileSync(outputFile, sarifRun.stdout || '{}', 'utf8');
-    sarifFile = outputFile;
-  } else if (format === 'junit') {
-    const junitArgs = ['scan', targetPath, '--format', 'junit'];
-    if (policyPath) junitArgs.push('--policy', policyPath);
-    const junitRun = runCli(actionPath, junitArgs);
-    fs.writeFileSync(outputFile, junitRun.stdout || '', 'utf8');
-  } else {
+  if (format === 'json') {
     fs.writeFileSync(outputFile, JSON.stringify(report, null, 2), 'utf8');
   }
 

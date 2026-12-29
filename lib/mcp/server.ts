@@ -1,21 +1,5 @@
 import * as readline from 'node:readline';
-import {
-  evaluateAgentBlastRadius,
-  inspectPackage,
-  scanDiffForSlopsquatting,
-  generateInTotoAttestation,
-  scanForPromptInjection,
-  runChaosGuardSimulation,
-  type PackageEcosystem,
-} from '../agent-guard';
-import { getAllTemplates } from '../../services/policy-engine/templates';
-import { StaticAnalysisService } from '../../services/static-analysis';
-import { redactSecrets } from '../secrets/redaction';
-import { generateAutofixes } from '../autofix';
-import { computeDecisionHash } from '../provenance/evidence-formats';
-import { loadDecisionSnapshot, replayDecisionSnapshot } from '../provenance/replay';
-import { distillIncidentToPolicyRule } from '../policy/incident-distiller';
-import { sha256OfText } from '../provenance';
+import type { PackageEcosystem } from '../agent-guard/package-slopsquatting';
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -287,10 +271,12 @@ export async function callTool(
             capabilities: [
               'blast_radius',
               'slopsquatting_defense',
+              'prompt_injection_firewall',
               'post_edit_verify',
               'autofix_code',
               'decision_replay',
               'incident_rule_distiller',
+              'chaos_guard',
               'in_toto_attestation',
               'aibom',
               'compliance_policies',
@@ -310,6 +296,7 @@ export async function callTool(
   }
 
   if (name === 'readylayer.check_blast_radius') {
+    const { evaluateAgentBlastRadius } = await import('../agent-guard/blast-radius');
     const filePaths = Array.isArray(args?.filePaths)
       ? args.filePaths.filter((p): p is string => typeof p === 'string')
       : [];
@@ -320,6 +307,7 @@ export async function callTool(
   }
 
   if (name === 'readylayer.scan_package') {
+    const { inspectPackage } = await import('../agent-guard/package-slopsquatting');
     const packageName = typeof args?.packageName === 'string' ? args.packageName : '';
     const rawEco = typeof args?.ecosystem === 'string' ? (args.ecosystem as PackageEcosystem) : 'npm';
     const ecosystem: PackageEcosystem = VALID_ECOSYSTEMS.has(rawEco) ? rawEco : 'npm';
@@ -336,6 +324,20 @@ export async function callTool(
   }
 
   if (name === 'readylayer.preflight_check') {
+    const [
+      { evaluateAgentBlastRadius },
+      { scanDiffForSlopsquatting },
+      { redactSecrets },
+      { computeDecisionHash },
+      { sha256OfText },
+    ] = await Promise.all([
+      import('../agent-guard/blast-radius'),
+      import('../agent-guard/package-slopsquatting'),
+      import('../secrets/redaction'),
+      import('../provenance/evidence-formats'),
+      import('../provenance'),
+    ]);
+
     const filePaths = Array.isArray(args?.filePaths)
       ? args.filePaths.filter((p): p is string => typeof p === 'string')
       : [];
@@ -356,7 +358,9 @@ export async function callTool(
       policyVersionHash,
       diffHash: diff ? sha256OfText(diff) : undefined,
       blocked,
-      score: blocked ? Math.min(40, 100 - blastRadius.overallScore) : 100 - Math.round(blastRadius.overallScore / 4),
+      score: blocked
+        ? Math.min(40, 100 - blastRadius.overallScore)
+        : 100 - Math.round(blastRadius.overallScore / 4),
       rulesFired: [
         ...(blastRadius.blockedAutonomousMerge ? [`blast-radius.${blastRadius.highestTier}`] : []),
         ...(slopsquatting && !slopsquatting.passed ? ['supply-chain.slopsquatting'] : []),
@@ -388,6 +392,22 @@ export async function callTool(
   }
 
   if (name === 'readylayer.post_edit_verify') {
+    const [
+      { StaticAnalysisService },
+      { evaluateAgentBlastRadius },
+      { redactSecrets },
+      { generateAutofixes },
+      { computeDecisionHash },
+      { sha256OfText },
+    ] = await Promise.all([
+      import('../../services/static-analysis'),
+      import('../agent-guard/blast-radius'),
+      import('../secrets/redaction'),
+      import('../autofix'),
+      import('../provenance/evidence-formats'),
+      import('../provenance'),
+    ]);
+
     const filePath = typeof args?.filePath === 'string' ? args.filePath : '';
     const content = typeof args?.content === 'string' ? args.content : '';
 
@@ -455,6 +475,10 @@ export async function callTool(
   }
 
   if (name === 'readylayer.autofix_code') {
+    const [{ StaticAnalysisService }, { generateAutofixes }] = await Promise.all([
+      import('../../services/static-analysis'),
+      import('../autofix'),
+    ]);
     const filePath = typeof args?.filePath === 'string' ? args.filePath : '';
     const content = typeof args?.content === 'string' ? args.content : '';
     const analyzer = new StaticAnalysisService();
@@ -466,6 +490,7 @@ export async function callTool(
   }
 
   if (name === 'readylayer.replay_decision') {
+    const { loadDecisionSnapshot, replayDecisionSnapshot } = await import('../provenance/replay');
     const hashOrPath = typeof args?.hashOrPath === 'string' ? args.hashOrPath : '';
     const snapshot = loadDecisionSnapshot(hashOrPath);
     const verification = await replayDecisionSnapshot(snapshot);
@@ -475,6 +500,7 @@ export async function callTool(
   }
 
   if (name === 'readylayer.distill_rule') {
+    const { distillIncidentToPolicyRule } = await import('../policy/incident-distiller');
     const incidentId = typeof args?.incidentId === 'string' ? args.incidentId : 'INC-000';
     const title = typeof args?.title === 'string' ? args.title : 'Untitled incident';
     const badDiff = typeof args?.badDiff === 'string' ? args.badDiff : '';
@@ -498,6 +524,10 @@ export async function callTool(
   }
 
   if (name === 'readylayer.attest_provenance') {
+    const [{ evaluateAgentBlastRadius }, { generateInTotoAttestation }] = await Promise.all([
+      import('../agent-guard/blast-radius'),
+      import('../agent-guard/attestation'),
+    ]);
     const commitSha = typeof args?.commitSha === 'string' ? args.commitSha : 'HEAD';
     const diffContent = typeof args?.diffContent === 'string' ? args.diffContent : '';
     const agentId = typeof args?.agentId === 'string' ? args.agentId : 'agent';
@@ -520,6 +550,7 @@ export async function callTool(
   }
 
   if (name === 'readylayer.scan_prompt_injection') {
+    const { scanForPromptInjection } = await import('../agent-guard/prompt-injection-firewall');
     const filePath = typeof args?.filePath === 'string' ? args.filePath : 'AGENTS.md';
     const content = typeof args?.content === 'string' ? args.content : '';
     const result = scanForPromptInjection(filePath, content);
@@ -529,6 +560,7 @@ export async function callTool(
   }
 
   if (name === 'readylayer.chaos_guard') {
+    const { runChaosGuardSimulation } = await import('../agent-guard/chaos-guard');
     const report = await runChaosGuardSimulation();
     return {
       content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
@@ -536,6 +568,7 @@ export async function callTool(
   }
 
   if (name === 'readylayer.get_compliance_policies') {
+    const { getAllTemplates } = await import('../../services/policy-engine/templates');
     const category = typeof args?.category === 'string' ? args.category : 'all';
     let templates = getAllTemplates();
     if (category !== 'all') {
