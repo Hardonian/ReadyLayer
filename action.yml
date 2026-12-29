@@ -1,5 +1,5 @@
-name: 'ReadyLayer Governance Action'
-description: 'Deterministic AI code change governance, policy enforcement, and audit evidence generation.'
+name: 'ReadyLayer Governance Action (Zero-Secret OSS)'
+description: 'Deterministic AI code change governance, slopsquatting/blast-radius checks, SARIF/JUnit/certificate output with zero external secrets required.'
 author: 'ReadyLayer'
 branding:
   icon: 'shield'
@@ -7,15 +7,15 @@ branding:
 
 inputs:
   api-key:
-    description: 'ReadyLayer API key'
+    description: 'Optional ReadyLayer API key (omit for zero-secret local OSS governance)'
     required: false
     default: ''
   api-url:
-    description: 'ReadyLayer API URL'
+    description: 'Optional ReadyLayer API URL'
     required: false
     default: 'https://app.readylayer.com'
   command:
-    description: 'Action command to execute (scan, review, verify)'
+    description: 'Action command to execute (scan, agent-guard, verify)'
     required: false
     default: 'scan'
   path:
@@ -23,19 +23,31 @@ inputs:
     required: false
     default: '.'
   policy:
-    description: 'Policy pack identifier or local ruleset'
+    description: 'Optional local policy pack file path'
     required: false
     default: ''
   format:
-    description: 'Output format (console, json, sarif)'
+    description: 'Primary report format (json, sarif, junit)'
     required: false
     default: 'sarif'
   output-file:
-    description: 'Output file path for report results'
+    description: 'Output file path for primary report'
     required: false
-    default: 'readylayer-report.json'
+    default: 'readylayer.sarif'
+  upload-sarif:
+    description: 'Upload generated SARIF 2.1.0 report to GitHub Code Scanning (requires security-events: write)'
+    required: false
+    default: 'false'
+  generate-certificate:
+    description: 'Write a shareable SVG Merge Confidence Certificate file'
+    required: false
+    default: 'true'
+  save-snapshot:
+    description: 'Persist deterministic replay snapshot under .readylayer/snapshots/'
+    required: false
+    default: 'true'
   fail-on-findings:
-    description: 'Whether to exit with a non-zero code on policy violations'
+    description: 'Exit non-zero (code 2) when blocking policy violations are detected'
     required: false
     default: 'true'
 
@@ -49,9 +61,24 @@ outputs:
   high-issues:
     description: 'Count of high severity issues'
     value: ${{ steps.run-readylayer.outputs.high-issues }}
+  score:
+    description: 'Deterministic readiness score (0-100)'
+    value: ${{ steps.run-readylayer.outputs.score }}
   passed:
-    description: 'Whether governance checks passed'
+    description: 'Whether governance checks passed (true/false)'
     value: ${{ steps.run-readylayer.outputs.passed }}
+  policy-version-hash:
+    description: 'SHA-256 hash of the evaluated policy version'
+    value: ${{ steps.run-readylayer.outputs.policy-version-hash }}
+  decision-hash:
+    description: 'Deterministic SHA-256 hash of the governance decision'
+    value: ${{ steps.run-readylayer.outputs.decision-hash }}
+  sarif-file:
+    description: 'Path to generated SARIF 2.1.0 file'
+    value: ${{ steps.run-readylayer.outputs.sarif-file }}
+  certificate-svg:
+    description: 'Path to generated Merge Confidence Certificate SVG'
+    value: ${{ steps.run-readylayer.outputs.certificate-svg }}
 
 runs:
   using: 'composite'
@@ -59,9 +86,9 @@ runs:
     - name: Set up Node.js
       uses: actions/setup-node@v4
       with:
-        node-version: '20'
+        node-version: '24'
 
-    - name: Run ReadyLayer Action
+    - name: Run ReadyLayer Zero-Secret Governance Gate
       id: run-readylayer
       shell: bash
       env:
@@ -72,9 +99,15 @@ runs:
         INPUT_POLICY: ${{ inputs.policy }}
         INPUT_FORMAT: ${{ inputs.format }}
         INPUT_OUTPUT_FILE: ${{ inputs.output-file }}
+        INPUT_GENERATE_CERTIFICATE: ${{ inputs.generate-certificate }}
+        INPUT_SAVE_SNAPSHOT: ${{ inputs.save-snapshot }}
         INPUT_FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
-        npx tsx "${{ github.action_path }}/cli/readylayer-cli.ts" $INPUT_COMMAND "$INPUT_PATH" \
-          --format "$INPUT_FORMAT" \
-          ${INPUT_POLICY:+--policy "$INPUT_POLICY"} \
-          ${INPUT_OUTPUT_FILE:+--output "$INPUT_OUTPUT_FILE"}
+        node "${ACTION_PATH}/scripts/github-action-entrypoint.mjs"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && steps.run-readylayer.outputs.sarif-file != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.run-readylayer.outputs.sarif-file }}

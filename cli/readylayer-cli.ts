@@ -345,6 +345,9 @@ interface ScanOptions {
   repository?: string;
   format?: 'console' | 'json' | 'sarif' | 'junit';
   json?: boolean;
+  output?: string;
+  saveSnapshot?: boolean;
+  cache?: boolean;
   maxFiles?: string;
 }
 
@@ -406,18 +409,49 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
     { buildJUnitXml, buildSarifReport, computeDecisionHash, sortFindingsDeterministically },
     { sha256OfText },
     { mapWithConcurrency, withTimeout },
+    { IncrementalScanCache },
   ] = await Promise.all([
     import('../services/static-analysis'),
     import('../lib/provenance/evidence-formats'),
     import('../lib/provenance'),
     import('../lib/utils/resilience'),
+    import('../lib/cache/incremental-scan-cache'),
   ]);
   const staticAnalyzer = new StaticAnalysisService();
+
+  const policyContent =
+    options.policy && fs.existsSync(options.policy)
+      ? fs.readFileSync(options.policy, 'utf-8')
+      : 'readylayer-default-static-policy-v1';
+  const policyVersionHash = sha256OfText(policyContent);
+
+  const useCache = options.cache !== false;
+  const scanCache = useCache ? new IncrementalScanCache() : null;
+  const snapshotFiles: Array<{ path: string; content: string }> = [];
 
   const perFileResults = await mapWithConcurrency(files, 8, async (file) => {
     try {
       const content = fs.readFileSync(file, 'utf-8');
       const relPath = path.relative(targetDir, file).replace(/\\/g, '/');
+      if (options.saveSnapshot) {
+        snapshotFiles.push({ path: relPath, content });
+      }
+
+      if (scanCache) {
+        const cacheKey = IncrementalScanCache.computeKey(relPath, content, policyVersionHash);
+        const cached = scanCache.get(cacheKey);
+        if (cached) {
+          return cached;
+        }
+        const analyzed = await withTimeout(
+          () => staticAnalyzer.analyze(relPath, content),
+          10_000,
+          `analyze(${relPath})`
+        );
+        scanCache.set(cacheKey, analyzed);
+        return analyzed;
+      }
+
       return await withTimeout(
         () => staticAnalyzer.analyze(relPath, content),
         10_000,
@@ -429,6 +463,7 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
     }
   });
 
+  scanCache?.flush();
   const allIssues = perFileResults.flat();
 
   const sortedIssues = sortFindingsDeterministically(allIssues);
@@ -444,11 +479,6 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
     0,
     100 - counts.critical * 20 - counts.high * 10 - counts.medium * 5 - counts.low * 2
   );
-  const policyContent =
-    options.policy && fs.existsSync(options.policy)
-      ? fs.readFileSync(options.policy, 'utf-8')
-      : 'readylayer-default-static-policy-v1';
-  const policyVersionHash = sha256OfText(policyContent);
   const decisionHash = computeDecisionHash({
     policyVersionHash,
     blocked: isBlocked,
@@ -457,25 +487,39 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
     findings: sortedIssues,
   });
 
+  let snapshotPath: string | undefined;
+  if (options.saveSnapshot) {
+    const { createDecisionSnapshot, saveDecisionSnapshot } = await import('../lib/provenance/replay');
+    const snapshot = createDecisionSnapshot({
+      policySource: policyContent,
+      files: snapshotFiles,
+      findings: sortedIssues,
+      blocked: isBlocked,
+      score,
+    });
+    snapshotPath = saveDecisionSnapshot(snapshot);
+  }
+
+  let formattedOutput = '';
   if (effectiveFormat === 'json') {
-    cliLog(
-      JSON.stringify(
-        {
-          schemaVersion: '1.0.0',
-          targetDir,
-          filesScanned: files.length,
-          issuesCount: sortedIssues.length,
-          severityCounts: counts,
-          score,
-          isBlocked,
-          exitCode: isBlocked ? CLI_EXIT_CODES.POLICY_FAIL : CLI_EXIT_CODES.PASS,
-          policy_version_hash: policyVersionHash,
-          decision_hash: decisionHash,
-          issues: sortedIssues,
-        },
-        null,
-        2
-      )
+    formattedOutput = JSON.stringify(
+      {
+        schemaVersion: '1.0.0',
+        targetDir,
+        filesScanned: files.length,
+        issuesCount: sortedIssues.length,
+        severityCounts: counts,
+        score,
+        isBlocked,
+        exitCode: isBlocked ? CLI_EXIT_CODES.POLICY_FAIL : CLI_EXIT_CODES.PASS,
+        policy_version_hash: policyVersionHash,
+        decision_hash: decisionHash,
+        cacheStats: scanCache?.getStats(),
+        snapshotPath,
+        issues: sortedIssues,
+      },
+      null,
+      2
     );
   } else if (effectiveFormat === 'sarif') {
     const sarifReport = buildSarifReport({
@@ -484,16 +528,22 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
       decisionHash,
       blocked: isBlocked,
     });
-    cliLog(JSON.stringify(sarifReport, null, 2));
+    formattedOutput = JSON.stringify(sarifReport, null, 2);
   } else if (effectiveFormat === 'junit') {
-    cliLog(
-      buildJUnitXml({
-        findings: sortedIssues,
-        policyVersionHash,
-        decisionHash,
-        blocked: isBlocked,
-      })
-    );
+    formattedOutput = buildJUnitXml({
+      findings: sortedIssues,
+      policyVersionHash,
+      decisionHash,
+      blocked: isBlocked,
+    });
+  }
+
+  if (formattedOutput) {
+    if (options.output) {
+      fs.writeFileSync(options.output, `${formattedOutput}\n`, 'utf8');
+    } else {
+      cliLog(formattedOutput);
+    }
   } else {
     cliLog('\n=== ReadyLayer Scan Results ===');
     if (sortedIssues.length === 0) {
@@ -511,6 +561,9 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
       cliLog(`Total Findings: ${sortedIssues.length} (Critical: ${counts.critical}, High: ${counts.high}, Medium: ${counts.medium}, Low: ${counts.low})`);
       cliLog(`Policy Version Hash: ${policyVersionHash.slice(0, 16)}`);
       cliLog(`Decision Hash: ${decisionHash.slice(0, 16)}`);
+      if (snapshotPath) {
+        cliLog(`Replay Snapshot: ${snapshotPath}`);
+      }
       cliLog(`Decision: ${isBlocked ? '❌ BLOCKED (Policy Violations Detected)' : '⚠️  PASSED WITH WARNINGS'}`);
     }
   }
@@ -617,6 +670,9 @@ program
   .option('-r, --repository <id>', 'Repository ID')
   .option('-f, --format <format>', 'Output format: console, json, sarif, junit', 'console')
   .option('--json', 'Shorthand for --format json (clean JSON on stdout)')
+  .option('-o, --output <path>', 'Write structured output to file instead of stdout')
+  .option('--save-snapshot', 'Persist deterministic replay snapshot under .readylayer/snapshots/')
+  .option('--no-cache', 'Bypass content-addressed incremental scan cache')
   .option('--max-files <number>', 'Maximum files to scan', '500')
   .action(scanDirectory);
 
@@ -1083,6 +1139,319 @@ mcp
     const { runMcpPing } = await import('../lib/mcp/ping');
     const result = await runMcpPing();
     cliLog(JSON.stringify(result, null, 2));
+  });
+
+program
+  .command('fix <file>')
+  .description('Generate or apply deterministic autofix patches for policy findings in a file')
+  .option('--apply', 'Apply patches in-place to the file')
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(async (filePath: string, options: { apply?: boolean; json?: boolean }) => {
+    if (!fs.existsSync(filePath)) {
+      if (options.json) {
+        cliLog(JSON.stringify({ ok: false, error: `File not found: ${filePath}` }, null, 2));
+      } else {
+        cliError(`Error: File not found: ${filePath}`);
+      }
+      process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
+    }
+
+    const content = fs.readFileSync(filePath, 'utf8');
+    const [{ StaticAnalysisService }, { generateAutofixes }] = await Promise.all([
+      import('../services/static-analysis'),
+      import('../lib/autofix'),
+    ]);
+    const analyzer = new StaticAnalysisService();
+    const issues = await analyzer.analyze(filePath, content);
+    const result = generateAutofixes(filePath, content, issues);
+
+    if (options.apply && result.changed) {
+      fs.writeFileSync(filePath, result.patchedContent, 'utf8');
+    }
+
+    if (options.json) {
+      cliLog(
+        JSON.stringify(
+          {
+            ok: true,
+            applied: Boolean(options.apply && result.changed),
+            file: result.file,
+            patchesCount: result.patches.length,
+            patches: result.patches,
+            unifiedDiff: result.unifiedDiff,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    if (!result.changed) {
+      cliLog(`✅ No automatic fixes needed for ${filePath}.`);
+      return;
+    }
+
+    cliLog(result.unifiedDiff);
+    if (options.apply) {
+      cliLog(`\n✅ Applied ${result.patches.length} patch(es) to ${filePath}.`);
+    } else {
+      cliLog(`\nℹ️  Found ${result.patches.length} fix(es). Re-run with --apply to write changes.`);
+    }
+  });
+
+program
+  .command('replay <hashOrPath>')
+  .description('Deterministically replay a saved decision snapshot and verify hash parity')
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(async (hashOrPath: string, options: { json?: boolean }) => {
+    try {
+      const { loadDecisionSnapshot, replayDecisionSnapshot } = await import(
+        '../lib/provenance/replay'
+      );
+      const snapshot = loadDecisionSnapshot(hashOrPath);
+      const result = await replayDecisionSnapshot(snapshot);
+
+      if (options.json) {
+        cliLog(
+          JSON.stringify(
+            {
+              exitCode: result.verified ? CLI_EXIT_CODES.PASS : CLI_EXIT_CODES.POLICY_FAIL,
+              ...result,
+            },
+            null,
+            2
+          )
+        );
+      } else {
+        cliLog(
+          result.verified
+            ? `✅ Decision replay VERIFIED: ${result.recomputedDecisionHash}`
+            : `❌ Decision replay MISMATCH:\n${result.mismatches.map((m) => `  - ${m}`).join('\n')}`
+        );
+      }
+
+      if (!result.verified) {
+        process.exit(CLI_EXIT_CODES.POLICY_FAIL);
+      }
+    } catch (error) {
+      const safeMsg = await safeCliError(error);
+      if (options.json) {
+        cliLog(JSON.stringify({ verified: false, error: safeMsg }, null, 2));
+      } else {
+        cliError(`Error: ${safeMsg}`);
+      }
+      process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
+    }
+  });
+
+program
+  .command('verify-bundle <file>')
+  .description('Offline verify a Sigstore DSSE / in-toto governance attestation bundle')
+  .option('--algorithm <alg>', 'Verification algorithm: hmac-sha256 or ed25519', 'hmac-sha256')
+  .option('--key <keyOrSecret>', 'HMAC secret or Ed25519 public key PEM (or set env)')
+  .option('--issuer <url>', 'Expected OIDC issuer URL')
+  .option('--repo <name>', 'Expected OIDC repository (owner/repo)')
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(
+    async (
+      bundlePath: string,
+      options: {
+        algorithm: string;
+        key?: string;
+        issuer?: string;
+        repo?: string;
+        json?: boolean;
+      }
+    ) => {
+      try {
+        if (!fs.existsSync(bundlePath)) {
+          throw new Error(`Bundle file not found: ${bundlePath}`);
+        }
+        const raw = JSON.parse(fs.readFileSync(bundlePath, 'utf8')) as unknown;
+        const { verifySigstoreDsseBundle } = await import('../lib/agent-guard/sigstore-oidc');
+
+        const verification =
+          options.algorithm === 'ed25519'
+            ? {
+                algorithm: 'ed25519' as const,
+                publicKey: options.key || process.env.READYLAYER_ATTESTATION_ED25519_PUBLIC_KEY || '',
+              }
+            : {
+                algorithm: 'hmac-sha256' as const,
+                secret:
+                  options.key ||
+                  process.env.READYLAYER_ATTESTATION_SIGNING_KEY ||
+                  process.env.READY_LAYER_MASTER_KEY ||
+                  '',
+              };
+
+        const expectedIdentity =
+          options.issuer || options.repo
+            ? { issuer: options.issuer, repository: options.repo }
+            : undefined;
+
+        const result = verifySigstoreDsseBundle(raw, verification, expectedIdentity);
+        if (options.json) {
+          cliLog(JSON.stringify(result, null, 2));
+        } else {
+          cliLog(
+            result.valid
+              ? `✅ Bundle VERIFIED (keyId=${result.keyId}, alg=${result.algorithm})`
+              : `❌ Bundle verification FAILED: ${result.error}`
+          );
+        }
+        if (!result.valid) {
+          process.exit(CLI_EXIT_CODES.POLICY_FAIL);
+        }
+      } catch (error) {
+        const safeMsg = await safeCliError(error);
+        if (options.json) {
+          cliLog(JSON.stringify({ valid: false, error: safeMsg }, null, 2));
+        } else {
+          cliError(`Error: ${safeMsg}`);
+        }
+        process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
+      }
+    }
+  );
+
+program
+  .command('cert')
+  .description('Render a shareable SVG Merge Confidence Certificate')
+  .option('--repo <name>', 'Repository name', path.basename(process.cwd()))
+  .option('--pr <number>', 'Pull request number')
+  .option('--sha <sha>', 'Commit SHA', 'HEAD')
+  .option('--score <number>', 'Confidence score (0-100)', '100')
+  .option('--verdict <verdict>', 'PASSED, BLOCKED, or NEEDS_DUAL_CUSTODY', 'PASSED')
+  .option('--tier <tier>', 'Blast radius tier', 'TIER_2_APPLICATION')
+  .option('--decision <hash>', 'Decision SHA-256 hash', '0000000000000000')
+  .option('--policy <hash>', 'Policy version SHA-256 hash', '0000000000000000')
+  .option('--issues <count>', 'Findings count', '0')
+  .option('--theme <theme>', 'dark or light', 'dark')
+  .option('-o, --output <path>', 'Output SVG file path')
+  .action(
+    async (options: {
+      repo: string;
+      pr?: string;
+      sha: string;
+      score: string;
+      verdict: string;
+      tier: string;
+      decision: string;
+      policy: string;
+      issues: string;
+      theme: string;
+      output?: string;
+    }) => {
+      const { renderMergeConfidenceCertificateSvg } = await import(
+        '../lib/cultural-artifacts/certificate-svg'
+      );
+      const svg = renderMergeConfidenceCertificateSvg({
+        repository: options.repo,
+        prNumber: options.pr ? Number.parseInt(options.pr, 10) : undefined,
+        commitSha: options.sha,
+        score: Number.parseFloat(options.score),
+        verdict:
+          options.verdict === 'BLOCKED' || options.verdict === 'NEEDS_DUAL_CUSTODY'
+            ? options.verdict
+            : 'PASSED',
+        blastRadiusTier:
+          options.tier === 'TIER_0_CRITICAL' ||
+          options.tier === 'TIER_1_PERSISTENCE' ||
+          options.tier === 'TIER_3_SAFE'
+            ? options.tier
+            : 'TIER_2_APPLICATION',
+        decisionHash: options.decision,
+        policyVersionHash: options.policy,
+        issuesCount: Number.parseInt(options.issues, 10) || 0,
+        theme: options.theme === 'light' ? 'light' : 'dark',
+      });
+
+      if (options.output) {
+        fs.writeFileSync(options.output, `${svg}\n`, 'utf8');
+      } else {
+        cliLog(svg);
+      }
+    }
+  );
+
+program
+  .command('lsp')
+  .description('Start Universal Language Server Protocol (LSP) daemon over stdio')
+  .action(async () => {
+    const { startLspServer } = await import('../lib/lsp/server');
+    startLspServer();
+  });
+
+program
+  .command('distill <diffFile>')
+  .description('Distill a post-incident diff into a deterministic policy rule + Vitest fixture')
+  .requiredOption('--incident <id>', 'Incident identifier (e.g. INC-402)')
+  .requiredOption('--title <title>', 'Short incident title')
+  .option('--severity <level>', 'critical, high, medium, or low', 'high')
+  .option('--json', 'Emit full structured rule + test fixtures as JSON')
+  .action(
+    async (
+      diffFile: string,
+      options: { incident: string; title: string; severity: string; json?: boolean }
+    ) => {
+      if (!fs.existsSync(diffFile)) {
+        cliError(`Error: Diff file not found: ${diffFile}`);
+        process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
+      }
+      const badDiff = fs.readFileSync(diffFile, 'utf8');
+      const { distillIncidentToPolicyRule } = await import('../lib/policy/incident-distiller');
+      const severity =
+        options.severity === 'critical' ||
+        options.severity === 'high' ||
+        options.severity === 'medium' ||
+        options.severity === 'low'
+          ? options.severity
+          : 'high';
+      const rule = distillIncidentToPolicyRule({
+        incidentId: options.incident,
+        title: options.title,
+        badDiff,
+        severity,
+      });
+
+      if (options.json) {
+        cliLog(JSON.stringify(rule, null, 2));
+      } else {
+        cliLog(rule.yamlSnippet);
+      }
+    }
+  );
+
+program
+  .command('benchmark-models <observationsJson>')
+  .description('Compute AI Model Showdown governance leaderboard from run telemetry JSON')
+  .option('--json', 'Emit machine-readable JSON leaderboard')
+  .action(async (observationsPath: string, options: { json?: boolean }) => {
+    if (!fs.existsSync(observationsPath)) {
+      cliError(`Error: Observations file not found: ${observationsPath}`);
+      process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
+    }
+    const raw = JSON.parse(fs.readFileSync(observationsPath, 'utf8')) as unknown;
+    if (!Array.isArray(raw)) {
+      cliError('Error: Observations JSON must be an array of model run observations');
+      process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
+    }
+    const { computeModelShowdownLeaderboard } = await import('../lib/benchmarks/model-showdown');
+    const leaderboard = computeModelShowdownLeaderboard(raw);
+
+    if (options.json) {
+      cliLog(JSON.stringify(leaderboard, null, 2));
+    } else {
+      cliLog('\n=== ReadyLayer AI Model Showdown Leaderboard ===');
+      for (const entry of leaderboard.entries) {
+        cliLog(
+          `#${entry.rank} ${entry.model} (${entry.provider}) — Index: ${entry.compositeGovernanceIndex}/100 | First-Pass: ${entry.firstPassRatePct}% | Avg Score: ${entry.avgGovernanceScore} | Slop: ${entry.slopsquattingRatePct}%`
+        );
+      }
+      cliLog(`Leaderboard Hash: ${leaderboard.leaderboardHash.slice(0, 16)}`);
+    }
   });
 
 export function generatePreCommitHookScript(runnerCmd: string = 'npx readylayer'): string {

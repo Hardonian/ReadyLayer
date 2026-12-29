@@ -4,8 +4,16 @@ import {
   inspectPackage,
   scanDiffForSlopsquatting,
   generateInTotoAttestation,
+  type PackageEcosystem,
 } from '../agent-guard';
 import { getAllTemplates } from '../../services/policy-engine/templates';
+import { StaticAnalysisService } from '../../services/static-analysis';
+import { redactSecrets } from '../secrets/redaction';
+import { generateAutofixes } from '../autofix';
+import { computeDecisionHash } from '../provenance/evidence-formats';
+import { loadDecisionSnapshot, replayDecisionSnapshot } from '../provenance/replay';
+import { distillIncidentToPolicyRule } from '../policy/incident-distiller';
+import { sha256OfText } from '../provenance';
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -20,7 +28,7 @@ interface JsonRpcError {
   data?: unknown;
 }
 
-interface ToolDefinition {
+export interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: {
@@ -37,11 +45,13 @@ interface StdioLike {
   stderr: NodeJS.WritableStream;
 }
 
+const VALID_ECOSYSTEMS = new Set<PackageEcosystem>(['npm', 'pypi', 'crates', 'go']);
+
 function sendResponse(
   out: NodeJS.WritableStream,
   id: string | number | null | undefined,
   result?: unknown,
-  error?: JsonRpcError,
+  error?: JsonRpcError
 ): void {
   if (typeof id === 'undefined') {
     return;
@@ -50,7 +60,7 @@ function sendResponse(
   out.write(`${JSON.stringify({ jsonrpc: '2.0', id, ...(error ? { error } : { result }) })}\n`);
 }
 
-function getTools(): ToolDefinition[] {
+export function getTools(): ToolDefinition[] {
   return [
     {
       name: 'readylayer.health',
@@ -75,7 +85,7 @@ function getTools(): ToolDefinition[] {
     {
       name: 'readylayer.preflight_check',
       description:
-        'Preflight check for AI agents. Evaluates diffs and modified files against enterprise blast radius tiers, package slopsquatting risks, and policy constraints before writing or committing code.',
+        'Pre-tool guard hook for AI agents. Evaluates target file paths and diffs against blast-radius containment tiers, package slopsquatting risks, and secret leaks before writing or committing code.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -94,9 +104,37 @@ function getTools(): ToolDefinition[] {
       },
     },
     {
+      name: 'readylayer.post_edit_verify',
+      description:
+        'Post-edit guard hook for AI agents. Runs deterministic static security analysis, secret detection, blast-radius classification, decision hashing, and returns one-click autofix patches.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          filePath: { type: 'string', description: 'Relative path of the edited file' },
+          content: { type: 'string', description: 'Full file content after edit' },
+        },
+        required: ['filePath', 'content'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'readylayer.autofix_code',
+      description:
+        'Generates verified deterministic remediation patches, unified diffs, and GitHub Suggested Changes for findings in a file.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          filePath: { type: 'string', description: 'Relative file path' },
+          content: { type: 'string', description: 'Source code content to analyze and autofix' },
+        },
+        required: ['filePath', 'content'],
+        additionalProperties: false,
+      },
+    },
+    {
       name: 'readylayer.scan_package',
       description:
-        'Inspects a package dependency for AI hallucination / slopsquatting risks, typosquatting, and unverified package stems.',
+        'Inspects a package dependency for AI hallucination / slopsquatting risks, typosquatting, homoglyphs, and unverified package specifiers across npm, PyPI, crates, and Go.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -106,6 +144,9 @@ function getTools(): ToolDefinition[] {
             enum: ['npm', 'pypi', 'crates', 'go'],
             description: 'Target package ecosystem (default: npm)',
           },
+          versionSpecifier: { type: 'string', description: 'Optional version/URL specifier' },
+          ageInDays: { type: 'number', description: 'Optional package age in days' },
+          weeklyDownloads: { type: 'number', description: 'Optional weekly downloads' },
         },
         required: ['packageName'],
         additionalProperties: false,
@@ -137,7 +178,10 @@ function getTools(): ToolDefinition[] {
         properties: {
           commitSha: { type: 'string', description: 'Commit SHA or working tree identifier' },
           diffContent: { type: 'string', description: 'Full unified diff of the agentic change' },
-          agentId: { type: 'string', description: 'Identifier of the calling agent (e.g. claude-code, cursor, devin)' },
+          agentId: {
+            type: 'string',
+            description: 'Identifier of the calling agent (e.g. claude-code, cursor, devin)',
+          },
           model: { type: 'string', description: 'Underlying foundation model used' },
           prompts: {
             type: 'array',
@@ -146,6 +190,39 @@ function getTools(): ToolDefinition[] {
           },
         },
         required: ['commitSha', 'diffContent', 'agentId'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'readylayer.replay_decision',
+      description:
+        'Replays a saved ReadyLayer decision snapshot by decision_hash or path and verifies byte-for-byte hash parity.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          hashOrPath: { type: 'string', description: 'Decision hash prefix or snapshot file path' },
+        },
+        required: ['hashOrPath'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'readylayer.distill_rule',
+      description:
+        'Distills a post-incident diff or root-cause snippet into a deterministic ReadyLayer policy YAML rule and Vitest regression fixtures.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          incidentId: { type: 'string', description: 'Incident ticket or postmortem ID' },
+          title: { type: 'string', description: 'Short incident title' },
+          badDiff: { type: 'string', description: 'Diff or code snippet that caused the incident' },
+          severity: {
+            type: 'string',
+            enum: ['critical', 'high', 'medium', 'low'],
+            description: 'Severity level (default: high)',
+          },
+        },
+        required: ['incidentId', 'title', 'badDiff'],
         additionalProperties: false,
       },
     },
@@ -168,7 +245,10 @@ function getTools(): ToolDefinition[] {
   ];
 }
 
-async function callTool(name: string, args?: Record<string, unknown>): Promise<{ content: Array<{ type: 'text'; text: string }> }> {
+export async function callTool(
+  name: string,
+  args?: Record<string, unknown>
+): Promise<{ content: Array<{ type: 'text'; text: string }> }> {
   if (name === 'readylayer.health') {
     return {
       content: [
@@ -178,8 +258,18 @@ async function callTool(name: string, args?: Record<string, unknown>): Promise<{
             ok: true,
             service: 'readylayer-enterprise-mcp',
             transport: 'stdio',
-            capabilities: ['blast_radius', 'slopsquatting_defense', 'in_toto_attestation', 'aibom', 'compliance_policies'],
-            version: '2.0.0',
+            capabilities: [
+              'blast_radius',
+              'slopsquatting_defense',
+              'post_edit_verify',
+              'autofix_code',
+              'decision_replay',
+              'incident_rule_distiller',
+              'in_toto_attestation',
+              'aibom',
+              'compliance_policies',
+            ],
+            version: '2.1.0',
           }),
         },
       ],
@@ -194,7 +284,9 @@ async function callTool(name: string, args?: Record<string, unknown>): Promise<{
   }
 
   if (name === 'readylayer.check_blast_radius') {
-    const filePaths = Array.isArray(args?.filePaths) ? (args?.filePaths as string[]) : [];
+    const filePaths = Array.isArray(args?.filePaths)
+      ? args.filePaths.filter((p): p is string => typeof p === 'string')
+      : [];
     const evaluation = evaluateAgentBlastRadius(filePaths);
     return {
       content: [{ type: 'text', text: JSON.stringify(evaluation, null, 2) }],
@@ -203,28 +295,64 @@ async function callTool(name: string, args?: Record<string, unknown>): Promise<{
 
   if (name === 'readylayer.scan_package') {
     const packageName = typeof args?.packageName === 'string' ? args.packageName : '';
-    const ecosystem = (args?.ecosystem === 'pypi' ? 'pypi' : 'npm') as 'npm' | 'pypi';
-    const result = inspectPackage(packageName, ecosystem);
+    const rawEco = typeof args?.ecosystem === 'string' ? (args.ecosystem as PackageEcosystem) : 'npm';
+    const ecosystem: PackageEcosystem = VALID_ECOSYSTEMS.has(rawEco) ? rawEco : 'npm';
+    const result = inspectPackage(packageName, ecosystem, {
+      versionSpecifier:
+        typeof args?.versionSpecifier === 'string' ? args.versionSpecifier : undefined,
+      ageInDays: typeof args?.ageInDays === 'number' ? args.ageInDays : undefined,
+      weeklyDownloads:
+        typeof args?.weeklyDownloads === 'number' ? args.weeklyDownloads : undefined,
+    });
     return {
       content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
     };
   }
 
   if (name === 'readylayer.preflight_check') {
-    const filePaths = Array.isArray(args?.filePaths) ? (args?.filePaths as string[]) : [];
+    const filePaths = Array.isArray(args?.filePaths)
+      ? args.filePaths.filter((p): p is string => typeof p === 'string')
+      : [];
     const diff = typeof args?.diff === 'string' ? args.diff : '';
 
     const blastRadius = evaluateAgentBlastRadius(filePaths);
     const slopsquatting = diff ? scanDiffForSlopsquatting(diff) : undefined;
+    const secretScan = diff ? redactSecrets(diff, { logDetections: false }) : undefined;
+    const secretsDetected = secretScan ? secretScan.secretsFound > 0 : false;
 
-    const blocked = blastRadius.blockedAutonomousMerge || (slopsquatting ? !slopsquatting.passed : false);
+    const blocked =
+      blastRadius.blockedAutonomousMerge ||
+      (slopsquatting ? !slopsquatting.passed : false) ||
+      secretsDetected;
+
+    const policyVersionHash = sha256OfText('readylayer-mcp-preflight-v1');
+    const decisionHash = computeDecisionHash({
+      policyVersionHash,
+      diffHash: diff ? sha256OfText(diff) : undefined,
+      blocked,
+      score: blocked ? Math.min(40, 100 - blastRadius.overallScore) : 100 - Math.round(blastRadius.overallScore / 4),
+      rulesFired: [
+        ...(blastRadius.blockedAutonomousMerge ? [`blast-radius.${blastRadius.highestTier}`] : []),
+        ...(slopsquatting && !slopsquatting.passed ? ['supply-chain.slopsquatting'] : []),
+        ...(secretsDetected ? ['security.secret-leak'] : []),
+      ],
+      findings: [],
+    });
 
     const result = {
       decision: blocked ? 'BLOCKED' : 'APPROVED',
+      policy_version_hash: policyVersionHash,
+      decision_hash: decisionHash,
       blastRadius,
       slopsquatting,
+      secrets: secretScan
+        ? {
+            secretsFound: secretScan.secretsFound,
+            secretTypes: secretScan.secretTypes,
+          }
+        : undefined,
       governanceSummary: blocked
-        ? 'Preflight check failed: Changes cross enterprise containment boundaries or introduce unverified dependencies.'
+        ? 'Preflight check failed: Changes cross containment boundaries, introduce suspicious dependencies, or expose secrets.'
         : 'Preflight check passed: Changes within permissible autonomous thresholds.',
     };
 
@@ -233,12 +361,124 @@ async function callTool(name: string, args?: Record<string, unknown>): Promise<{
     };
   }
 
+  if (name === 'readylayer.post_edit_verify') {
+    const filePath = typeof args?.filePath === 'string' ? args.filePath : '';
+    const content = typeof args?.content === 'string' ? args.content : '';
+
+    const analyzer = new StaticAnalysisService();
+    const issues = await analyzer.analyze(filePath, content);
+    const blastRadius = evaluateAgentBlastRadius([filePath]);
+    const secretScan = redactSecrets(content, { logDetections: false });
+    const autofix = generateAutofixes(filePath, content, issues);
+
+    const blockingIssues = issues.filter(
+      (i) => i.severity === 'critical' || i.severity === 'high'
+    );
+    const blocked =
+      blockingIssues.length > 0 ||
+      secretScan.secretsFound > 0 ||
+      blastRadius.blockedAutonomousMerge;
+    const score = Math.max(
+      0,
+      100 -
+        issues.filter((i) => i.severity === 'critical').length * 20 -
+        issues.filter((i) => i.severity === 'high').length * 10 -
+        issues.filter((i) => i.severity === 'medium').length * 5 -
+        issues.filter((i) => i.severity === 'low').length * 2 -
+        secretScan.secretsFound * 25
+    );
+    const policyVersionHash = sha256OfText('readylayer-mcp-post-edit-v1');
+    const decisionHash = computeDecisionHash({
+      policyVersionHash,
+      diffHash: sha256OfText(content),
+      blocked,
+      score,
+      rulesFired: issues.map((i) => i.ruleId),
+      findings: issues,
+    });
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              decision: blocked ? 'BLOCKED' : 'APPROVED',
+              score,
+              policy_version_hash: policyVersionHash,
+              decision_hash: decisionHash,
+              issuesCount: issues.length,
+              issues,
+              secrets: {
+                secretsFound: secretScan.secretsFound,
+                secretTypes: secretScan.secretTypes,
+              },
+              blastRadius,
+              autofix: {
+                availablePatches: autofix.patches.length,
+                patches: autofix.patches,
+                unifiedDiff: autofix.unifiedDiff,
+              },
+            },
+            null,
+            2
+          ),
+        },
+      ],
+    };
+  }
+
+  if (name === 'readylayer.autofix_code') {
+    const filePath = typeof args?.filePath === 'string' ? args.filePath : '';
+    const content = typeof args?.content === 'string' ? args.content : '';
+    const analyzer = new StaticAnalysisService();
+    const issues = await analyzer.analyze(filePath, content);
+    const autofix = generateAutofixes(filePath, content, issues);
+    return {
+      content: [{ type: 'text', text: JSON.stringify(autofix, null, 2) }],
+    };
+  }
+
+  if (name === 'readylayer.replay_decision') {
+    const hashOrPath = typeof args?.hashOrPath === 'string' ? args.hashOrPath : '';
+    const snapshot = loadDecisionSnapshot(hashOrPath);
+    const verification = await replayDecisionSnapshot(snapshot);
+    return {
+      content: [{ type: 'text', text: JSON.stringify(verification, null, 2) }],
+    };
+  }
+
+  if (name === 'readylayer.distill_rule') {
+    const incidentId = typeof args?.incidentId === 'string' ? args.incidentId : 'INC-000';
+    const title = typeof args?.title === 'string' ? args.title : 'Untitled incident';
+    const badDiff = typeof args?.badDiff === 'string' ? args.badDiff : '';
+    const severity =
+      args?.severity === 'critical' ||
+      args?.severity === 'high' ||
+      args?.severity === 'medium' ||
+      args?.severity === 'low'
+        ? args.severity
+        : 'high';
+
+    const distilled = distillIncidentToPolicyRule({
+      incidentId,
+      title,
+      badDiff,
+      severity,
+    });
+    return {
+      content: [{ type: 'text', text: JSON.stringify(distilled, null, 2) }],
+    };
+  }
+
   if (name === 'readylayer.attest_provenance') {
     const commitSha = typeof args?.commitSha === 'string' ? args.commitSha : 'HEAD';
     const diffContent = typeof args?.diffContent === 'string' ? args.diffContent : '';
     const agentId = typeof args?.agentId === 'string' ? args.agentId : 'agent';
     const model = typeof args?.model === 'string' ? args.model : undefined;
-    const prompts = Array.isArray(args?.prompts) ? (args?.prompts as string[]) : undefined;
+    const prompts = Array.isArray(args?.prompts)
+      ? args.prompts.filter((p): p is string => typeof p === 'string')
+      : undefined;
 
     const blastRadius = evaluateAgentBlastRadius([]);
     const attestation = generateInTotoAttestation({
@@ -290,7 +530,7 @@ async function handleMessage(streams: StdioLike, message: string): Promise<void>
       protocolVersion: '2024-11-05',
       serverInfo: {
         name: 'readylayer-enterprise-mcp',
-        version: '2.0.0',
+        version: '2.1.0',
       },
       capabilities: {
         tools: {
@@ -309,9 +549,10 @@ async function handleMessage(streams: StdioLike, message: string): Promise<void>
   if (request.method === 'tools/call') {
     const params = request.params ?? {};
     const name = typeof params.name === 'string' ? params.name : '';
-    const args = typeof params.arguments === 'object' && params.arguments && !Array.isArray(params.arguments)
-      ? params.arguments as Record<string, unknown>
-      : {};
+    const args =
+      typeof params.arguments === 'object' && params.arguments && !Array.isArray(params.arguments)
+        ? (params.arguments as Record<string, unknown>)
+        : {};
 
     try {
       const result = await callTool(name, args);
