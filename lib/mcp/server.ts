@@ -4,6 +4,8 @@ import {
   inspectPackage,
   scanDiffForSlopsquatting,
   generateInTotoAttestation,
+  scanForPromptInjection,
+  runChaosGuardSimulation,
   type PackageEcosystem,
 } from '../agent-guard';
 import { getAllTemplates } from '../../services/policy-engine/templates';
@@ -223,6 +225,30 @@ export function getTools(): ToolDefinition[] {
           },
         },
         required: ['incidentId', 'title', 'badDiff'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'readylayer.scan_prompt_injection',
+      description:
+        'Scans agent instruction files (AGENTS.md, CLAUDE.md, .cursorrules, SKILL.md) or diffs for prompt-injection overrides, Trojan Source Unicode characters, and exfiltration payloads.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          filePath: { type: 'string', description: 'Path of the instruction file or diff' },
+          content: { type: 'string', description: 'Content to inspect' },
+        },
+        required: ['filePath', 'content'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'readylayer.chaos_guard',
+      description:
+        'Runs ReadyLayer adversarial red-team self-test scenarios (slopsquatting, Tier-0 RLS tamper, prompt injection, secret leak, SSRF IMDS, replay tamper) and returns a defense scorecard.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
         additionalProperties: false,
       },
     },
@@ -490,6 +516,22 @@ export async function callTool(
 
     return {
       content: [{ type: 'text', text: JSON.stringify(attestation, null, 2) }],
+    };
+  }
+
+  if (name === 'readylayer.scan_prompt_injection') {
+    const filePath = typeof args?.filePath === 'string' ? args.filePath : 'AGENTS.md';
+    const content = typeof args?.content === 'string' ? args.content : '';
+    const result = scanForPromptInjection(filePath, content);
+    return {
+      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+    };
+  }
+
+  if (name === 'readylayer.chaos_guard') {
+    const report = await runChaosGuardSimulation();
+    return {
+      content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
     };
   }
 

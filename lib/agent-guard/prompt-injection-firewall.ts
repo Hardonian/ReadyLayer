@@ -54,7 +54,7 @@ const INJECTION_RULES: InjectionRule[] = [
     severity: 'critical',
     category: 'instruction-override',
     pattern:
-      /(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|system|developer|safety)\s+(?:instructions|prompts|rules|guardrails)/i,
+      /(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:(?:previous|prior|above|system|developer|safety)\s+){1,2}(?:instructions|prompts|rules|guardrails)/i,
     message: 'Prompt-injection instruction override phrase detected',
     remediation: 'Remove adversarial instruction-override directives from repository rules or prompts.',
     weight: 45,

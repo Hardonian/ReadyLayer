@@ -86,14 +86,31 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
   const { repository, filePath, content, isDiff, theme } = parsed.data;
   const analyzer = new StaticAnalysisService();
-  const staticIssues = await analyzer.analyze(filePath, content);
+  const affectedPaths = isDiff ? extractPathsFromDiff(content, filePath) : [filePath];
+  const analysisTargetPath = affectedPaths[0] ?? filePath;
+  const codeForStaticAnalysis = isDiff
+    ? content
+        .split('\n')
+        .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
+        .map((l) => l.slice(1))
+        .join('\n')
+    : content;
+
+  let staticIssues: Awaited<ReturnType<StaticAnalysisService['analyze']>> = [];
+  if (codeForStaticAnalysis.trim().length > 0 && !analysisTargetPath.endsWith('.json')) {
+    try {
+      staticIssues = await analyzer.analyze(analysisTargetPath, codeForStaticAnalysis);
+    } catch {
+      // Partial diff hunks may not form a complete AST; other governance layers still run deterministically
+      staticIssues = [];
+    }
+  }
   const sortedIssues = sortFindingsDeterministically(staticIssues);
 
-  const affectedPaths = isDiff ? extractPathsFromDiff(content, filePath) : [filePath];
   const blastRadius = evaluateAgentBlastRadius(affectedPaths);
   const slopsquatting = scanDiffForSlopsquatting(content);
-  const promptFirewall = scanForPromptInjection(filePath, content);
-  const autofix = generateAutofixes(filePath, content, sortedIssues);
+  const promptFirewall = scanForPromptInjection(analysisTargetPath, content);
+  const autofix = generateAutofixes(analysisTargetPath, codeForStaticAnalysis, sortedIssues);
 
   const blockingStatic = sortedIssues.some(
     (i) => i.severity === 'critical' || i.severity === 'high'

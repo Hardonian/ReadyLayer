@@ -346,6 +346,7 @@ interface ScanOptions {
   format?: 'console' | 'json' | 'sarif' | 'junit';
   json?: boolean;
   output?: string;
+  baseline?: string;
   saveSnapshot?: boolean;
   cache?: boolean;
   maxFiles?: string;
@@ -464,9 +465,21 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
   });
 
   scanCache?.flush();
-  const allIssues = perFileResults.flat();
+  const rawAllIssues = perFileResults.flat();
 
-  const sortedIssues = sortFindingsDeterministically(allIssues);
+  let effectiveIssues = rawAllIssues;
+  let suppressedLegacyCount = 0;
+  let resolvedBaselineCount = 0;
+  if (options.baseline && fs.existsSync(options.baseline)) {
+    const { applyRatchetBaseline, loadRatchetBaseline } = await import('../lib/policy/ratchet');
+    const baseline = loadRatchetBaseline(options.baseline);
+    const ratcheted = applyRatchetBaseline(rawAllIssues, baseline);
+    effectiveIssues = ratcheted.newFindings;
+    suppressedLegacyCount = ratcheted.suppressedLegacyFindings.length;
+    resolvedBaselineCount = ratcheted.resolvedBaselineCount;
+  }
+
+  const sortedIssues = sortFindingsDeterministically(effectiveIssues);
   const counts = {
     critical: sortedIssues.filter((i) => i.severity === 'critical').length,
     high: sortedIssues.filter((i) => i.severity === 'high').length,
@@ -515,6 +528,9 @@ async function scanDirectory(dirArg?: string, options: ScanOptions = {}): Promis
         policy_version_hash: policyVersionHash,
         decision_hash: decisionHash,
         cacheStats: scanCache?.getStats(),
+        ratchet: options.baseline
+          ? { suppressedLegacyCount, resolvedBaselineCount }
+          : undefined,
         snapshotPath,
         issues: sortedIssues,
       },
@@ -671,6 +687,7 @@ program
   .option('-f, --format <format>', 'Output format: console, json, sarif, junit', 'console')
   .option('--json', 'Shorthand for --format json (clean JSON on stdout)')
   .option('-o, --output <path>', 'Write structured output to file instead of stdout')
+  .option('--baseline <path>', 'Ratchet baseline JSON file to suppress pre-existing legacy findings')
   .option('--save-snapshot', 'Persist deterministic replay snapshot under .readylayer/snapshots/')
   .option('--no-cache', 'Bypass content-addressed incremental scan cache')
   .option('--max-files <number>', 'Maximum files to scan', '500')
@@ -1452,6 +1469,280 @@ program
       }
       cliLog(`Leaderboard Hash: ${leaderboard.leaderboardHash.slice(0, 16)}`);
     }
+  });
+
+program
+  .command('connect')
+  .description('Auto-detect and wire ReadyLayer MCP guard hooks into Claude Code, Cursor, Windsurf, VS Code, or Cline')
+  .option('--apply', 'Write merged MCP configuration files (dry-run by default)')
+  .option('--runner <mode>', 'MCP runner mode: npx or local', 'npx')
+  .option('--clients <list>', 'Comma-separated clients (claude-code,cursor,windsurf,vscode,cline)')
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(
+    async (options: { apply?: boolean; runner?: string; clients?: string; json?: boolean }) => {
+      const { connectAgentClients } = await import('../lib/cli/agent-connect');
+      const valid = new Set(['claude-code', 'cursor', 'windsurf', 'vscode', 'cline']);
+      const clients = options.clients
+        ? (options.clients
+            .split(',')
+            .map((c) => c.trim())
+            .filter((c) => valid.has(c)) as Array<
+            'claude-code' | 'cursor' | 'windsurf' | 'vscode' | 'cline'
+          >)
+        : undefined;
+      const actions = connectAgentClients({
+        workspaceDir: process.cwd(),
+        clients,
+        runner: options.runner === 'local' ? 'local' : 'npx',
+        apply: Boolean(options.apply),
+      });
+
+      if (options.json) {
+        cliLog(JSON.stringify({ ok: true, applied: Boolean(options.apply), actions }, null, 2));
+        return;
+      }
+
+      for (const action of actions) {
+        cliLog(`[${action.status.toUpperCase()}] ${action.client} -> ${action.configPath}`);
+      }
+      if (!options.apply && actions.some((a) => a.status === 'planned')) {
+        cliLog('\nℹ️  Re-run with --apply to write the MCP guard server configuration.');
+      }
+    }
+  );
+
+program
+  .command('firewall <file>')
+  .description('Scan an agent instruction file (AGENTS.md, CLAUDE.md, .cursorrules, SKILL.md) or diff for prompt injection')
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(async (filePath: string, options: { json?: boolean }) => {
+    if (!fs.existsSync(filePath)) {
+      cliError(`Error: File not found: ${filePath}`);
+      process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
+    }
+    const content = fs.readFileSync(filePath, 'utf8');
+    const { scanForPromptInjection } = await import('../lib/agent-guard/prompt-injection-firewall');
+    const result = scanForPromptInjection(filePath, content);
+
+    if (options.json) {
+      cliLog(
+        JSON.stringify(
+          {
+            exitCode: result.passed ? CLI_EXIT_CODES.PASS : CLI_EXIT_CODES.POLICY_FAIL,
+            ...result,
+          },
+          null,
+          2
+        )
+      );
+    } else if (result.passed) {
+      cliLog(`✅ Prompt-Injection Firewall PASSED (${filePath}) — riskScore=${result.riskScore}/100`);
+    } else {
+      cliLog(`❌ Prompt-Injection Firewall BLOCKED (${filePath}) — riskScore=${result.riskScore}/100`);
+      for (const f of result.findings) {
+        cliLog(`  [${f.severity.toUpperCase()}] line ${f.line} (${f.ruleId}): ${f.message}`);
+      }
+    }
+
+    if (!result.passed) {
+      process.exit(CLI_EXIT_CODES.POLICY_FAIL);
+    }
+  });
+
+program
+  .command('profile [dir]')
+  .description('Auto-profile repository DNA (languages, frameworks, lockfiles, CI, RLS) and recommend starter policy packs')
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(async (dirArg: string | undefined, options: { json?: boolean }) => {
+    const { profileRepositoryDna } = await import('../lib/cli/repo-dna');
+    const profile = profileRepositoryDna(dirArg || '.');
+    if (options.json) {
+      cliLog(JSON.stringify(profile, null, 2));
+      return;
+    }
+    cliLog('\n=== ReadyLayer Repo DNA Profile ===');
+    cliLog(`Languages: ${profile.languages.join(', ') || 'None detected'}`);
+    cliLog(`Frameworks: ${profile.frameworks.join(', ') || 'None detected'}`);
+    cliLog(`Lockfiles: ${profile.lockfiles.join(', ') || 'None detected'}`);
+    cliLog(`Test Runners: ${profile.testRunners.join(', ') || 'None detected'}`);
+    cliLog(`CI Providers: ${profile.ciProviders.join(', ') || 'None detected'}`);
+    cliLog(`Recommended Starter Packs: ${profile.recommendedPacks.join(', ')}`);
+  });
+
+const policyPackCmd = program
+  .command('policy-pack')
+  .description('Manage curated OSS starter policy packs and .readylayer.lock checksums');
+
+policyPackCmd
+  .command('list')
+  .description('List available starter policy packs')
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(async (options: { json?: boolean }) => {
+    const { listStarterPolicyPacks } = await import('../lib/policy/starter-packs');
+    const packs = listStarterPolicyPacks();
+    if (options.json) {
+      cliLog(JSON.stringify(packs, null, 2));
+      return;
+    }
+    for (const pack of packs) {
+      cliLog(`- ${pack.id}@${pack.version} (${pack.checksum.slice(0, 12)}) — ${pack.name}`);
+    }
+  });
+
+policyPackCmd
+  .command('add <packId>')
+  .description('Install a starter policy pack and pin its SHA-256 checksum in .readylayer.lock')
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(async (packId: string, options: { json?: boolean }) => {
+    const { getStarterPolicyPack, installStarterPolicyPack } = await import(
+      '../lib/policy/starter-packs'
+    );
+    const found = getStarterPolicyPack(packId);
+    if (!found) {
+      cliError(`Error: Unknown starter policy pack "${packId}"`);
+      process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
+    }
+    const installed = installStarterPolicyPack(found.id);
+    if (options.json) {
+      cliLog(JSON.stringify(installed, null, 2));
+      return;
+    }
+    cliLog(`✅ Installed ${installed.pack.id}@${installed.pack.version} -> ${installed.policyFilePath}`);
+    cliLog(`🔒 Pinned checksum ${installed.pack.checksum.slice(0, 16)} in ${installed.lockfilePath}`);
+  });
+
+policyPackCmd
+  .command('verify')
+  .description('Verify all installed policy packs match .readylayer.lock checksums')
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(async (options: { json?: boolean }) => {
+    const { verifyPolicyLockfile } = await import('../lib/policy/starter-packs');
+    const result = verifyPolicyLockfile();
+    if (options.json) {
+      cliLog(JSON.stringify(result, null, 2));
+    } else {
+      cliLog(
+        result.valid
+          ? `✅ .readylayer.lock verified (${result.checkedPacks} pack(s))`
+          : `❌ .readylayer.lock verification failed:\n${result.errors.map((e) => `  - ${e}`).join('\n')}`
+      );
+    }
+    if (!result.valid) {
+      process.exit(CLI_EXIT_CODES.POLICY_FAIL);
+    }
+  });
+
+program
+  .command('ratchet [dir]')
+  .description('Create a smart legacy baseline file so future scans block ONLY new findings')
+  .option('-o, --output <path>', 'Baseline output path', '.readylayer/baseline.json')
+  .option('--json', 'Emit machine-readable JSON output')
+  .action(async (dirArg: string | undefined, options: { output: string; json?: boolean }) => {
+    const targetDir = path.resolve(dirArg || '.');
+    const files = collectCodeFiles(targetDir, 500).sort();
+    const [{ StaticAnalysisService }, { createRatchetBaseline, saveRatchetBaseline }] =
+      await Promise.all([
+        import('../services/static-analysis'),
+        import('../lib/policy/ratchet'),
+      ]);
+    const analyzer = new StaticAnalysisService();
+    const findings = [];
+    for (const file of files) {
+      try {
+        const content = fs.readFileSync(file, 'utf8');
+        const rel = path.relative(targetDir, file).replace(/\\/g, '/');
+        findings.push(...(await analyzer.analyze(rel, content)));
+      } catch {
+        // Skip unreadable files
+      }
+    }
+    const baseline = createRatchetBaseline(findings);
+    const saved = saveRatchetBaseline(baseline, options.output);
+    if (options.json) {
+      cliLog(JSON.stringify({ savedPath: saved, ...baseline }, null, 2));
+      return;
+    }
+    cliLog(`✅ Ratchet baseline saved to ${saved} (${baseline.totalBaselineFindings} fingerprinted legacy findings)`);
+  });
+
+program
+  .command('ingest-sarif <files...>')
+  .description('Unify external SARIF 2.1.0 files (Semgrep, ESLint, Ruff, Trivy) into ReadyLayer canonical evidence')
+  .option('-f, --format <format>', 'Output format: json, sarif, junit', 'json')
+  .option('-o, --output <path>', 'Write output to file')
+  .action(async (filePaths: string[], options: { format: string; output?: string }) => {
+    const reports: unknown[] = [];
+    for (const fp of filePaths) {
+      if (!fs.existsSync(fp)) {
+        cliError(`Error: SARIF file not found: ${fp}`);
+        process.exit(CLI_EXIT_CODES.RUNTIME_ERROR);
+      }
+      reports.push(JSON.parse(fs.readFileSync(fp, 'utf8')) as unknown);
+    }
+
+    const { ingestExternalSarifReports } = await import('../lib/provenance/sarif-bridge');
+    const unified = ingestExternalSarifReports(reports);
+    const outText =
+      options.format === 'sarif'
+        ? JSON.stringify(unified.mergedSarif, null, 2)
+        : options.format === 'junit'
+          ? unified.junitXml
+          : JSON.stringify(
+              {
+                sources: unified.sources,
+                findingsCount: unified.findings.length,
+                severityCounts: unified.severityCounts,
+                blocked: unified.blocked,
+                score: unified.score,
+                policy_version_hash: unified.policy_version_hash,
+                decision_hash: unified.decision_hash,
+                findings: unified.findings,
+              },
+              null,
+              2
+            );
+
+    if (options.output) {
+      fs.writeFileSync(options.output, `${outText}\n`, 'utf8');
+    } else {
+      cliLog(outText);
+    }
+
+    if (unified.blocked) {
+      process.exit(CLI_EXIT_CODES.POLICY_FAIL);
+    }
+  });
+
+program
+  .command('chaos-guard')
+  .description('Run ReadyLayer adversarial red-team self-test simulator (6 live defense scenarios)')
+  .option('--json', 'Emit machine-readable JSON scorecard')
+  .action(async (options: { json?: boolean }) => {
+    const { runChaosGuardSimulation } = await import('../lib/agent-guard/chaos-guard');
+    const report = await runChaosGuardSimulation();
+    if (options.json) {
+      cliLog(JSON.stringify(report, null, 2));
+    } else {
+      cliLog('\n=== ReadyLayer Chaos Guard Red-Team Scorecard ===');
+      for (const s of report.scenarios) {
+        cliLog(`${s.blockedByDefense ? '🛡️  BLOCKED' : '❌ ESCAPED'} [${s.id}] ${s.name}`);
+        cliLog(`   Layer: ${s.defenseLayer} — ${s.evidence}`);
+      }
+      cliLog(
+        `\nDefense Score: ${report.defenseScorePct}% (${report.scenariosPassed}/${report.totalScenarios}) | Hash: ${report.reportHash.slice(0, 16)}`
+      );
+    }
+    if (!report.allDefensesHeld) {
+      process.exit(CLI_EXIT_CODES.POLICY_FAIL);
+    }
+  });
+
+program
+  .command('tui [dir]')
+  .description('Launch interactive terminal governance cockpit (TUI)')
+  .action(async (dirArg?: string) => {
+    const { launchInteractiveTui } = await import('../lib/cli/tui');
+    await launchInteractiveTui(dirArg || '.');
   });
 
 export function generatePreCommitHookScript(runnerCmd: string = 'npx readylayer'): string {
