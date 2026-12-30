@@ -125,7 +125,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@next/bundle-analyzer": "^16.5.2",
+    "@next/bundle-analyzer": "^16.5.3",
     "@playwright/test": "^1.65.2",
     "@prisma/client": "~6.19.3",
     "@tailwindcss/postcss": "^4.3.4",
